@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 __pycache__/
 *.pyc
 *.pyo
@@ -9,3 +10,14 @@ venv/
 *.zip
 config.ini
 reports/
+=======
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.git/
+.venv/
+venv/
+*.db
+*.zip
+>>>>>>> 1e3c33c091105b2dd737170cd3ab60be9d4db0ed
