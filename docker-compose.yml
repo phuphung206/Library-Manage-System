@@ -1,0 +1,35 @@
+# SQL Server 2022 + automatic schema/seed for development (NFR-06).
+#   docker compose up -d          -> database on localhost,1433 with sample data
+#   docker compose run --rm tests -> run the pytest suite in a container
+# The Tkinter desktop app itself runs on your machine (python main.py) with config.ini:
+#   [database] server = localhost,1433 / trusted_connection = no / username = sa / password = <MSSQL_SA_PASSWORD>
+services:
+  db:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-Lms#Dev2026}"
+    ports:
+      - "1433:1433"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      retries: 12
+
+  db-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-Lms#Dev2026}"
+    volumes:
+      - ./Database:/sql:ro
+    entrypoint: ["/bin/bash", "-c",
+      "for f in /sql/schema.sql /sql/seed_data.sql; do /opt/mssql-tools18/bin/sqlcmd -C -b -S db -U sa -P \"$$MSSQL_SA_PASSWORD\" -i $$f || exit 1; done"]
+    restart: "no"
+
+  tests:
+    build: .
+    profiles: ["tests"]
+    command: ["python", "-m", "pytest", "-q"]

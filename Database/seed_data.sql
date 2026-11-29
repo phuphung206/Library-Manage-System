@@ -1,164 +1,165 @@
-﻿USE master;
-GO
-
--- 1. XÓA CSDL CŨ ĐỂ LÀM SẠCH HOÀN TOÀN
-IF DB_ID('library_management_system') IS NOT NULL
-BEGIN
-    ALTER DATABASE library_management_system SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-    DROP DATABASE library_management_system;
-END
-GO
-
--- 2. TẠO LẠI CSDL
-CREATE DATABASE library_management_system;
-GO
-
+﻿-- =====================================================================
+-- SAMPLE DATA for the Library Management System (Group 12)
+-- Run AFTER Database/schema.sql. The script deletes existing data and reloads it,
+-- so it can be run any number of times.
+--
+-- Password of ALL sample accounts: 123456
+--   admin     : phu.admin@lms.example.com / LIB-2026-001
+--   librarian : minh.lib@lms.example.com  / LIB-2026-002
+--   member    : phuphung206@gmail.com     / MEM-2026-007  (demo account with a real mailbox)
+--   member    : sofia@example.com         / MEM-2026-001 ...
+--
+-- Sample members use example.com addresses (reserved, never delivered) so no e-mail
+-- is ever sent to strangers. Only phuphung206@gmail.com receives real e-mails.
+-- =====================================================================
 USE library_management_system;
 GO
 
--- 3. TẠO CẤU TRÚC BẢNG (Đã bọc ngoặc vuông chuẩn xác)
-CREATE TABLE [system_configs] (
-    [config_key] VARCHAR(50) PRIMARY KEY, [config_value] VARCHAR(255), [description] NVARCHAR(255), [updated_at] DATETIME DEFAULT GETDATE()
-);
+SET NOCOUNT ON;
 
-CREATE TABLE [users] (
-    [user_id] INT IDENTITY(1,1) PRIMARY KEY, [username] VARCHAR(50), [password_hash] VARCHAR(255), [full_name] NVARCHAR(100), [identity_number] VARCHAR(20), [phone] VARCHAR(15), [email] VARCHAR(100), [address] NVARCHAR(255), [role] VARCHAR(20), [status] VARCHAR(20), [card_number] VARCHAR(20), [membership_expiry_date] DATE, [created_at] DATETIME DEFAULT GETDATE()
-);
-
-CREATE TABLE [categories] (
-    [category_id] INT IDENTITY(1,1) PRIMARY KEY, [name] NVARCHAR(100), [description] NVARCHAR(255)
-);
-
-CREATE TABLE [authors] (
-    [author_id] INT IDENTITY(1,1) PRIMARY KEY, [author_name] NVARCHAR(100), [bio] NVARCHAR(500)
-);
-
-CREATE TABLE [book_titles] (
-    [title_id] INT IDENTITY(1,1) PRIMARY KEY, [title] NVARCHAR(255), [category_id] INT, [publisher] NVARCHAR(100), [publish_year] INT, [description] NVARCHAR(500), [created_at] DATETIME DEFAULT GETDATE()
-);
-
-CREATE TABLE [book_authors] (
-    [title_id] INT, [author_id] INT, PRIMARY KEY ([title_id], [author_id])
-);
-
-CREATE TABLE [book_copies] (
-    [copy_id] INT IDENTITY(1,1) PRIMARY KEY, [title_id] INT, [barcode] VARCHAR(50), [status] VARCHAR(20), [condition] VARCHAR(20), [created_at] DATETIME DEFAULT GETDATE()
-);
-
-CREATE TABLE [loan_transactions] (
-    [loan_id] INT IDENTITY(1,1) PRIMARY KEY, [user_id] INT, [copy_id] INT, [borrow_date] DATE, [due_date] DATE, [return_date] DATE NULL, [status] VARCHAR(50), [created_at] DATETIME DEFAULT GETDATE()
-);
-
-CREATE TABLE [fines] (
-    [fine_id] INT IDENTITY(1,1) PRIMARY KEY, [loan_id] INT, [user_id] INT, [amount] DECIMAL(18,2), [fine_reason] VARCHAR(100), [status] VARCHAR(20), [created_at] DATETIME DEFAULT GETDATE()
-);
-
-CREATE TABLE [fine_payments] (
-    [payment_id] INT IDENTITY(1,1) PRIMARY KEY, [fine_id] INT, [amount_paid] DECIMAL(18,2), [payment_method] VARCHAR(50), [payment_date] DATETIME, [receipt_number] VARCHAR(50)
-);
-
-CREATE TABLE [BORROW_SLIP] (
-    [BorrowSlipID] INT IDENTITY(1,1) PRIMARY KEY, [ReaderID] INT, [EmployeeID] INT, [BorrowDate] DATE, [DueDate] DATE, [ActualReturnDate] DATE NULL, [Status] VARCHAR(50)
-);
-
-CREATE TABLE [RESERVATION] (
-    [ReservationID] INT IDENTITY(1,1) PRIMARY KEY, [ISBN] VARCHAR(50), [ReaderID] INT, [ReservationDate] DATETIME, [Status] VARCHAR(50)
-);
+-- 1. Delete existing data (system_configs is kept)
+DELETE FROM notifications;
+DELETE FROM fine_payments;
+DELETE FROM fines;
+DELETE FROM reservations;
+DELETE FROM loan_transactions;
+DELETE FROM book_copies;
+DELETE FROM book_authors;
+DELETE FROM book_titles;
+DELETE FROM authors;
+DELETE FROM publishers;
+DELETE FROM categories;
+UPDATE system_configs SET updated_by = NULL;
+DELETE FROM users;
 GO
 
--- 4. BƠM DỮ LIỆU ĐẠI TRÀ (BIG DATA SEEDING)
-INSERT INTO [system_configs] ([config_key], [config_value], [description]) VALUES 
-('MAX_BORROW_BOOKS', '5', N'Số lượng sách tối đa được mượn'), 
-('MAX_BORROW_DAYS', '14', N'Số ngày mượn tối đa'), 
-('FINE_PER_DAY_VND', '5000', N'Tiền phạt mỗi ngày trễ hạn');
+DECLARE @pwd VARCHAR(255) = '$2b$12$uCsaHSTW9NbjqYt6UZ3LKuStAmqRiRXRKF1C7Mb.a083qWpAeosrK'; -- "123456"
+DECLARE @now DATETIME2 = SYSDATETIME();
+DECLARE @expiry DATE = DATEADD(YEAR, 1, CAST(@now AS DATE));
 
--- Thêm Users (Admin, Librarian, và 8 Members)
-SET IDENTITY_INSERT [users] ON;
-INSERT INTO [users] ([user_id], [username], [password_hash], [full_name], [identity_number], [phone], [email], [address], [role], [status], [card_number]) VALUES
-(1, 'admin', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Phùng Gia Phú', '079012345678', '0901234567', 'phu.admin@library.com', N'Bình Thạnh, TP.HCM', 'ADMIN', 'ACTIVE', 'LIB-2026-001'),
-(2, 'librarian_minh', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Trần Tuấn Minh', '079012345679', '0912345678', 'minh.lib@library.com', N'Quận 1, TP.HCM', 'LIBRARIAN', 'ACTIVE', 'LIB-2026-002'),
-(3, 'sofia', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Sofia Perez', '079012345680', '0923456789', 'sofia@gmail.com', N'Quận 2, TP.HCM', 'MEMBER', 'ACTIVE', 'MEM-2026-001'),
-(4, 'alex', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Alex Morgan', '079012345681', '0934567890', 'alex@gmail.com', N'Quận 7, TP.HCM', 'MEMBER', 'ACTIVE', 'MEM-2026-002'),
-(5, 'jamie', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Jamie Chen', '079012345682', '0945678901', 'jamie@gmail.com', N'Gò Vấp, TP.HCM', 'MEMBER', 'LOCKED', 'MEM-2026-003'),
-(6, 'hoang.nguyen', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Nguyễn Việt Hoàng', '079012345683', '0956789012', 'hoang@gmail.com', N'Quận 3, TP.HCM', 'MEMBER', 'ACTIVE', 'MEM-2026-004'),
-(7, 'mai.le', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Lê Thị Mai', '079012345684', '0967890123', 'mai.le@gmail.com', N'Quận 5, TP.HCM', 'MEMBER', 'ACTIVE', 'MEM-2026-005'),
-(8, 'tuan.tran', '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW', N'Trần Quốc Tuấn', '079012345685', '0978901234', 'tuan.tran@gmail.com', N'Quận 10, TP.HCM', 'MEMBER', 'ACTIVE', 'MEM-2026-006');
-SET IDENTITY_INSERT [users] OFF;
+-- 2. Users: 1 admin, 1 librarian, 6 members
+--    #5 is LOCKED, #8 has an expired card, #7 has unpaid fines (see section 7)
+SET IDENTITY_INSERT users ON;
+INSERT INTO users (user_id, card_number, full_name, email, password_hash, phone, identity_number, address, role, status, membership_expiry_date) VALUES
+(1, 'LIB-2026-001', N'Phùng Gia Phú',     'phu.admin@lms.example.com', @pwd, '0901234567', '079012345678', N'Binh Thanh, HCMC', 'ADMIN',     'ACTIVE', NULL),
+(2, 'LIB-2026-002', N'Trần Tuấn Minh',    'minh.lib@lms.example.com',  @pwd, '0912345678', '079012345679', N'District 1, HCMC',     'LIBRARIAN', 'ACTIVE', NULL),
+(3, 'MEM-2026-001', N'Sofia Perez',       'sofia@example.com',       @pwd, '0923456789', '079012345680', N'District 2, HCMC',     'MEMBER',    'ACTIVE', @expiry),
+(4, 'MEM-2026-002', N'Alex Morgan',       'alex@example.com',        @pwd, '0934567890', '079012345681', N'District 7, HCMC',     'MEMBER',    'ACTIVE', @expiry),
+(5, 'MEM-2026-003', N'Jamie Chen',        'jamie@example.com',       @pwd, '0945678901', '079012345682', N'Go Vap, HCMC',     'MEMBER',    'LOCKED', @expiry),
+(6, 'MEM-2026-004', N'Nguyễn Việt Hoàng', 'hoang@example.com',       @pwd, '0956789012', '079012345683', N'District 3, HCMC',     'MEMBER',    'ACTIVE', @expiry),
+(7, 'MEM-2026-005', N'Lê Thị Mai',        'mai.le@example.com',      @pwd, '0967890123', '079012345684', N'District 5, HCMC',     'MEMBER',    'ACTIVE', @expiry),
+(8, 'MEM-2026-006', N'Trần Quốc Tuấn',    'tuan.tran@example.com',   @pwd, '0978901234', '079012345685', N'District 10, HCMC',    'MEMBER',    'ACTIVE', DATEADD(DAY, -10, CAST(@now AS DATE))),
+-- Demo account (real mailbox): has a loan due in 2 days and is first in the queue for "How to Win Friends"
+(9, 'MEM-2026-007', N'Phùng Gia Phú',     'phuphung206@gmail.com',   @pwd, '0909206206', '079012345686', N'Binh Thanh, HCMC',     'MEMBER',    'ACTIVE', @expiry);
+SET IDENTITY_INSERT users OFF;
 
--- Thêm 7 Thể loại
-SET IDENTITY_INSERT [categories] ON;
-INSERT INTO [categories] ([category_id], [name], [description]) VALUES 
-(1, N'Khoa học Máy tính', N'Lập trình, thuật toán, AI, dữ liệu'), 
-(2, N'Tâm lý học', N'Khoa học hành vi, tư duy, não bộ'), 
-(3, N'Kinh tế & Quản trị', N'Kinh doanh, chứng khoán, quản trị nhân sự'), 
-(4, N'Tiểu thuyết viễn tưởng', N'Sci-Fi, phiêu lưu kỳ ảo ngoài vũ trụ'),
-(5, N'Văn học Việt Nam', N'Truyện ngắn, tiểu thuyết đương đại'),
-(6, N'Lịch sử & Khoa học', N'Lịch sử nhân loại, vũ trụ học'),
-(7, N'Kỹ năng sống', N'Phát triển bản thân, giao tiếp');
-SET IDENTITY_INSERT [categories] OFF;
+-- 3. Categories, publishers, authors
+SET IDENTITY_INSERT categories ON;
+INSERT INTO categories (category_id, category_name, description) VALUES
+(1, N'Computer Science',       N'Programming, algorithms, AI, data'),
+(2, N'Psychology',             N'Behavioural science, thinking, the brain'),
+(3, N'Economics & Management',  N'Business, finance, people management'),
+(4, N'Science Fiction',        N'Sci-fi and fantasy adventures'),
+(5, N'Vietnamese Literature',  N'Short stories and contemporary novels'),
+(6, N'History & Science',      N'Human history, cosmology'),
+(7, N'Self-help',              N'Personal development, communication');
+SET IDENTITY_INSERT categories OFF;
 
--- Thêm 8 Tác giả
-SET IDENTITY_INSERT [authors] ON;
-INSERT INTO [authors] ([author_id], [author_name], [bio]) VALUES 
-(1, N'Thomas H. Cormen', N'Giáo sư khoa học máy tính tại MIT.'), 
-(2, N'Daniel Kahneman', N'Nhà tâm lý học, đoạt giải Nobel Kinh tế.'), 
-(3, N'David Thomas', N'Tác giả nổi tiếng trong giới lập trình phần mềm.'), 
-(4, N'Frank Herbert', N'Tiểu thuyết gia người Mỹ, tác giả của Dune.'),
-(5, N'Robert C. Martin', N'Tác giả cuốn Clean Code (Uncle Bob).'),
-(6, N'Nguyễn Nhật Ánh', N'Nhà văn nổi tiếng với tuổi thơ Việt Nam.'),
-(7, N'Dale Carnegie', N'Chuyên gia nhân tế học, tác giả Đắc Nhân Tâm.'),
-(8, N'Yuval Noah Harari', N'Giáo sư lịch sử, tác giả Sapiens.');
-SET IDENTITY_INSERT [authors] OFF;
+SET IDENTITY_INSERT publishers ON;
+INSERT INTO publishers (publisher_id, publisher_name) VALUES
+(1, N'MIT Press'), (2, N'Farrar, Straus and Giroux'), (3, N'Addison-Wesley'), (4, N'Chilton Books'),
+(5, N'Prentice Hall'), (6, N'Tre Publishing House'), (7, N'Simon & Schuster'), (8, N'Harper');
+SET IDENTITY_INSERT publishers OFF;
 
--- Thêm 9 Đầu sách
-SET IDENTITY_INSERT [book_titles] ON;
-INSERT INTO [book_titles] ([title_id], [title], [category_id], [publisher], [publish_year], [description]) VALUES 
-(1, N'Introduction to Algorithms', 1, N'MIT Press', 2009, N'Sách giáo khoa kinh điển về thuật toán.'), 
-(2, N'Thinking, Fast and Slow', 2, N'FSG', 2011, N'Phân tích 2 hệ thống tư duy.'), 
-(3, N'The Pragmatic Programmer', 1, N'Addison-Wesley', 1999, N'Cẩm nang code thực chiến.'), 
-(4, N'Dune', 4, N'Chilton Books', 1965, N'Kiệt tác khoa học viễn tưởng.'),
-(5, N'Clean Code: A Handbook of Agile Software', 1, N'Prentice Hall', 2008, N'Cách viết mã nguồn sạch và dễ bảo trì.'),
-(6, N'Mắt Biếc', 5, N'NXB Trẻ', 1990, N'Truyện dài về tình yêu tuổi học trò.'),
-(7, N'Cho Tôi Xin Một Vé Đi Tuổi Thơ', 5, N'NXB Trẻ', 2008, N'Hồi ức tuổi thơ tuyệt đẹp.'),
-(8, N'Đắc Nhân Tâm', 7, N'Simon & Schuster', 1936, N'Nghệ thuật thu phục lòng người.'),
-(9, N'Sapiens: Lược Sử Loài Người', 6, N'Harper', 2011, N'Hành trình tiến hóa của nhân loại.');
-SET IDENTITY_INSERT [book_titles] OFF;
+SET IDENTITY_INSERT authors ON;
+INSERT INTO authors (author_id, author_name, biography) VALUES
+(1, N'Thomas H. Cormen',  N'Computer science professor.'),
+(2, N'Daniel Kahneman',   N'Psychologist, Nobel laureate in Economics.'),
+(3, N'David Thomas',      N'Author of software engineering books.'),
+(4, N'Frank Herbert',     N'American novelist, author of Dune.'),
+(5, N'Robert C. Martin',  N'Author of Clean Code (Uncle Bob).'),
+(6, N'Nguyễn Nhật Ánh',   N'Vietnamese novelist known for stories about childhood.'),
+(7, N'Dale Carnegie',     N'Author of How to Win Friends and Influence People.'),
+(8, N'Yuval Noah Harari', N'History professor, author of Sapiens.');
+SET IDENTITY_INSERT authors OFF;
 
-INSERT INTO [book_authors] ([title_id], [author_id]) VALUES 
+-- 4. Book titles
+SET IDENTITY_INSERT book_titles ON;
+INSERT INTO book_titles (book_id, isbn, title, category_id, publisher_id, publication_year, summary, cover_price) VALUES
+(1, '9780262033848', N'Introduction to Algorithms',          1, 1, 2009, N'The classic textbook on algorithms.', 450000),
+(2, '9780374533557', N'Thinking, Fast and Slow',             2, 2, 2011, N'An analysis of the two systems of thinking.',           220000),
+(3, '9780201616224', N'The Pragmatic Programmer',            1, 3, 1999, N'A practical handbook for software developers.',            300000),
+(4, '9780441013593', N'Dune',                                4, 4, 1965, N'A science-fiction masterpiece.',             250000),
+(5, '9780132350884', N'Clean Code',                          1, 5, 2008, N'How to write clean, maintainable code.',      120000),
+(6, '9786041000001', N'Dreamy Eyes',                         5, 6, 1990, N'A novel about first love in school years.',       90000),
+(7, '9786041000002', N'Ticket to Childhood',                 5, 6, 2008, N'Memories of childhood.',                           80000),
+(8, '9780671027032', N'How to Win Friends and Influence People',                        7, 7, 1936, N'The art of dealing with people.',            86000),
+(9, '9780062316097', N'Sapiens: A Brief History of Humankind',         6, 8, 2011, N'The story of human evolution.',        200000);
+SET IDENTITY_INSERT book_titles OFF;
+
+INSERT INTO book_authors (book_id, author_id) VALUES
 (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 6), (8, 7), (9, 8);
 
--- Thêm 18 Bản sao vật lý (để hiển thị kho sách)
-SET IDENTITY_INSERT [book_copies] ON;
-INSERT INTO [book_copies] ([copy_id], [title_id], [barcode], [status], [condition]) VALUES 
-(1, 1, 'M-0382', 'BORROWED', 'GOOD'), (2, 1, 'M-0383', 'AVAILABLE', 'NEW'), 
-(3, 2, 'M-0431', 'BORROWED', 'GOOD'), (4, 2, 'M-0432', 'AVAILABLE', 'GOOD'),
-(5, 3, 'M-0894', 'BORROWED', 'OLD'),  (6, 3, 'M-0895', 'AVAILABLE', 'NEW'),
-(7, 4, 'M-0954', 'AVAILABLE', 'GOOD'),(8, 4, 'M-0955', 'LOST', 'DAMAGED'),
-(9, 5, 'M-1101', 'BORROWED', 'NEW'),  (10, 5, 'M-1102', 'AVAILABLE', 'GOOD'),
-(11, 6, 'M-1201', 'AVAILABLE', 'NEW'), (12, 6, 'M-1202', 'BORROWED', 'GOOD'),
-(13, 7, 'M-1301', 'AVAILABLE', 'OLD'), (14, 7, 'M-1302', 'AVAILABLE', 'GOOD'),
-(15, 8, 'M-1401', 'BORROWED', 'GOOD'), (16, 8, 'M-1402', 'BORROWED', 'OLD'),
-(17, 9, 'M-1501', 'AVAILABLE', 'NEW'), (18, 9, 'M-1502', 'AVAILABLE', 'NEW');
-SET IDENTITY_INSERT [book_copies] OFF;
+-- 5. Physical copies (statuses match the loans and reservations below)
+SET IDENTITY_INSERT book_copies ON;
+INSERT INTO book_copies (copy_id, book_id, barcode, zone, shelf, floor, status) VALUES
+(1,  1, 'M-0382', N'A', N'A1', N'1', 'BORROWED'),  (2,  1, 'M-0383', N'A', N'A1', N'1', 'AVAILABLE'),
+(3,  2, 'M-0431', N'B', N'B2', N'1', 'BORROWED'),  (4,  2, 'M-0432', N'B', N'B2', N'1', 'BORROWED'),
+(5,  3, 'M-0894', N'A', N'A2', N'1', 'BORROWED'),  (6,  3, 'M-0895', N'A', N'A2', N'1', 'AVAILABLE'),
+(7,  4, 'M-0954', N'C', N'C1', N'2', 'BORROWED'),  (8,  4, 'M-0955', N'C', N'C1', N'2', 'BORROWED'),
+(9,  5, 'M-1101', N'A', N'A3', N'1', 'RESERVED'),  (10, 5, 'M-1102', N'A', N'A3', N'1', 'BORROWED'),
+(11, 6, 'M-1201', N'D', N'D1', N'2', 'AVAILABLE'), (12, 6, 'M-1202', N'D', N'D1', N'2', 'AVAILABLE'),
+(13, 7, 'M-1301', N'D', N'D2', N'2', 'DAMAGED'),   (14, 7, 'M-1302', N'D', N'D2', N'2', 'AVAILABLE'),
+(15, 8, 'M-1401', N'E', N'E1', N'3', 'BORROWED'),  (16, 8, 'M-1402', N'E', N'E1', N'3', 'BORROWED'),
+(17, 9, 'M-1501', N'E', N'E2', N'3', 'AVAILABLE'), (18, 9, 'M-1502', N'E', N'E2', N'3', 'LOST');
+SET IDENTITY_INSERT book_copies OFF;
 
--- Thêm 10 Phiếu mượn (để bảng Dashboard và Circulation đầy ắp)
-INSERT INTO [BORROW_SLIP] ([ReaderID], [EmployeeID], [BorrowDate], [DueDate], [ActualReturnDate], [Status]) VALUES 
-(3, 1, GETDATE()-3, GETDATE()+11, NULL, 'BORROWED'), 
-(4, 1, GETDATE()-1, GETDATE()+13, NULL, 'BORROWED'), 
-(5, 2, GETDATE()-20, GETDATE()-6, NULL, 'OVERDUE'),
-(6, 2, GETDATE()-14, GETDATE(), NULL, 'OVERDUE'), -- Vừa tới hạn hôm nay
-(7, 1, GETDATE()-5, GETDATE()+9, NULL, 'BORROWED'),
-(8, 1, GETDATE()-2, GETDATE()+12, NULL, 'BORROWED'),
-(3, 2, GETDATE()-18, GETDATE()-4, NULL, 'OVERDUE'),
-(4, 1, GETDATE()-10, GETDATE()+4, NULL, 'BORROWED'),
-(6, 2, GETDATE()-30, GETDATE()-16, GETDATE()-15, 'RETURNED'), -- Đã trả
-(7, 1, GETDATE()-25, GETDATE()-11, GETDATE()-10, 'RETURNED'); -- Đã trả
+-- 6. Loans (8 active: 2 overdue and 1 due today; 2 returned)
+SET IDENTITY_INSERT loan_transactions ON;
+INSERT INTO loan_transactions (loan_id, copy_id, member_id, checkout_librarian_id, checkin_librarian_id, borrow_date, due_date, return_date, renewal_count, return_condition, status) VALUES
+(1,  1,  3, 2, NULL, DATEADD(DAY, -3,  @now), DATEADD(DAY, 11,  @now), NULL, 0, NULL, 'BORROWED'),
+(2,  3,  4, 2, NULL, DATEADD(DAY, -20, @now), DATEADD(DAY, -6,  @now), NULL, 0, NULL, 'OVERDUE'),
+(3,  5,  6, 1, NULL, DATEADD(DAY, -5,  @now), DATEADD(DAY, 9,   @now), NULL, 0, NULL, 'BORROWED'),
+(4,  7,  3, 2, NULL, DATEADD(DAY, -24, @now), DATEADD(DAY, 4,   @now), NULL, 1, NULL, 'BORROWED'),
+(5,  8,  4, 2, NULL, DATEADD(DAY, -2,  @now), DATEADD(DAY, 12,  @now), NULL, 0, NULL, 'BORROWED'),
+(6,  15, 3, 2, NULL, DATEADD(DAY, -18, @now), DATEADD(DAY, -4,  @now), NULL, 0, NULL, 'OVERDUE'),
+(7,  16, 6, 1, NULL, DATEADD(DAY, -14, @now), DATEADD(HOUR, 6,  @now), NULL, 0, NULL, 'BORROWED'),
+(8,  10, 7, 2, NULL, DATEADD(DAY, -1,  @now), DATEADD(DAY, 13,  @now), NULL, 0, NULL, 'BORROWED'),
+(9,  12, 6, 2, 2,    DATEADD(DAY, -30, @now), DATEADD(DAY, -16, @now), DATEADD(DAY, -10, @now), 0, 'GOOD',    'RETURNED'),
+(10, 13, 7, 2, 2,    DATEADD(DAY, -25, @now), DATEADD(DAY, -11, @now), DATEADD(DAY, -5,  @now), 0, 'DAMAGED', 'RETURNED'),
+-- Phùng Gia Phú: one loan due in 2 days (triggers a due-reminder e-mail) and one returned on time (history)
+(11, 4,  9, 2, NULL, DATEADD(DAY, -12, @now), DATEADD(HOUR, 47, @now), NULL, 0, NULL, 'BORROWED'),
+(12, 17, 9, 2, 2,    DATEADD(DAY, -40, @now), DATEADD(DAY, -26, @now), DATEADD(DAY, -28, @now), 0, 'GOOD',    'RETURNED');
+SET IDENTITY_INSERT loan_transactions OFF;
 
--- Thêm 5 Đặt trước (FIFO Queue)
-INSERT INTO [RESERVATION] ([ISBN], [ReaderID], [ReservationDate], [Status]) VALUES 
-('978-013235', 4, GETDATE()-2, 'WAITING'), 
-('978-020183', 1, GETDATE(), 'READY'),
-('978-000111', 8, GETDATE()-3, 'WAITING'),
-('978-000222', 5, GETDATE()-1, 'READY'),
-('978-000333', 6, GETDATE(), 'WAITING');
+-- 7. Fines: #1 paid; #2 and #3 of Le Thi Mai unpaid (she is blocked from borrowing)
+SET IDENTITY_INSERT fines ON;
+INSERT INTO fines (fine_id, loan_id, member_id, fine_type, overdue_days, amount, status, created_at) VALUES
+(1, 9,  6, 'OVERDUE', 6, 30000, 'PAID',   DATEADD(DAY, -10, @now)),
+(2, 10, 7, 'OVERDUE', 6, 30000, 'UNPAID', DATEADD(DAY, -5,  @now)),
+(3, 10, 7, 'DAMAGED', 0, 40000, 'UNPAID', DATEADD(DAY, -5,  @now));
+SET IDENTITY_INSERT fines OFF;
+
+INSERT INTO fine_payments (fine_id, librarian_id, payment_method, amount_paid, receipt_code, payment_date) VALUES
+(1, 2, 'CASH', 30000, 'RCP-SEED-000001', DATEADD(DAY, -10, @now));
+
+-- 8. FIFO reservation queue
+--    Dune (both copies on loan): Hoang is first, Mai second
+--    How to Win Friends (both copies on loan): Phùng Gia Phú is first, Alex second
+--    Clean Code: copy M-1101 is held for Alex (READY_FOR_PICKUP)
+SET IDENTITY_INSERT reservations ON;
+INSERT INTO reservations (reservation_id, book_id, member_id, assigned_copy_id, reservation_date, hold_until, status) VALUES
+(1, 4, 6, NULL, DATEADD(DAY, -2, @now), NULL, 'WAITING'),
+(2, 4, 7, NULL, DATEADD(DAY, -1, @now), NULL, 'WAITING'),
+(3, 8, 4, NULL, DATEADD(DAY, -1, @now), NULL, 'WAITING'),
+(4, 5, 4, 9,    DATEADD(DAY, -3, @now), DATEADD(HOUR, 30, @now), 'READY_FOR_PICKUP'),
+(5, 8, 9, NULL, DATEADD(DAY, -2, @now), NULL, 'WAITING');
+SET IDENTITY_INSERT reservations OFF;
+
+-- email_sent = 1: sample notifications must not trigger real e-mails
+INSERT INTO notifications (user_id, notification_type, title, message, email_sent) VALUES
+(4, 'RESERVATION_READY', N'Reservation Ready for Pickup: "Clean Code"', N'Dear Alex Morgan, a copy of the book you reserved is held for you at the circulation desk for 48 hours (barcode M-1101).', 1);
+GO
+
+PRINT N'Sample data loaded successfully.';
 GO

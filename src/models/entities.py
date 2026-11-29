@@ -1,126 +1,107 @@
+"""Domain entities that complement user.py and book.py (see the class diagram, section 5.2).
+
+These dataclasses mirror the tables in Database/schema.sql.
+"""
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Optional
 
-# ==========================================
-# PHÂN HỆ 1: QUẢN LÝ NGƯỜI DÙNG & HỆ THỐNG (Người 1)
-# ==========================================
-@dataclass
-class User:
-    """Thực thể đại diện cho bảng users (Người dùng, Độc giả, Thủ thư, Admin)"""
-    user_id: int
-    username: str
-    password_hash: str
-    full_name: str
-    identity_number: str
-    phone: Optional[str] = None
-    email: Optional[str] = None
-    address: Optional[str] = None
-    role: str = 'MEMBER'  # ADMIN, LIBRARIAN, MEMBER
-    status: str = 'ACTIVE' # ACTIVE, LOCKED, EXPIRED
-    membership_expiry_date: Optional[date] = None
-    created_at: Optional[datetime] = None
 
-@dataclass
-class Notification:
-    """Thực thể đại diện cho bảng notifications (Thông báo hệ thống)"""
-    notification_id: int
-    user_id: int
-    message: str
-    is_read: bool = False
-    created_at: Optional[datetime] = None
-
-
-# ==========================================
-# PHÂN HỆ 2: QUẢN LÝ DANH MỤC SÁCH (Người 1 / Người 2)
-# ==========================================
 @dataclass
 class Category:
-    """Thực thể đại diện cho bảng categories (Thể loại sách)"""
-    category_id: int
-    name: str
+    """categories"""
+    category_id: Optional[int]
+    category_name: str
     description: Optional[str] = None
+
+
+@dataclass
+class Publisher:
+    """publishers"""
+    publisher_id: Optional[int]
+    publisher_name: str
+    address: Optional[str] = None
+    contact_email: Optional[str] = None
+
 
 @dataclass
 class Author:
-    """Thực thể đại diện cho bảng authors (Tác giả)"""
-    author_id: int
+    """authors"""
+    author_id: Optional[int]
     author_name: str
-    bio: Optional[str] = None
-
-@dataclass
-class BookTitle:
-    """Thực thể đại diện cho bảng book_titles (Đầu sách)"""
-    title_id: int
-    title: str
-    category_id: int
-    publisher: Optional[str] = None
-    publish_year: Optional[int] = None
-    description: Optional[str] = None
-    created_at: Optional[datetime] = None
-
-@dataclass
-class BookAuthor:
-    """Thực thể đại diện cho bảng book_authors (Bảng trung gian Sách - Tác giả)"""
-    title_id: int
-    author_id: int
-
-@dataclass
-class BookCopy:
-    """Thực thể đại diện cho bảng book_copies (Cuốn sách vật lý cụ thể)"""
-    copy_id: int
-    title_id: int
-    barcode: str
-    status: str = 'AVAILABLE' # AVAILABLE, BORROWED, LOST, DAMAGED
-    condition: Optional[str] = None
-    created_at: Optional[datetime] = None
+    biography: Optional[str] = None
 
 
-# ==========================================
-# PHÂN HỆ 3: MƯỢN TRẢ & LƯU THÔNG (Người 2)
-# ==========================================
 @dataclass
 class LoanTransaction:
-    """Thực thể đại diện cho bảng loan_transactions (Giao dịch Mượn/Trả)"""
-    loan_id: int
-    user_id: int
+    """loan_transactions — one row per borrowed physical copy."""
+    loan_id: Optional[int]
     copy_id: int
-    borrow_date: date
-    due_date: date
-    return_date: Optional[date] = None
-    status: str = 'BORROWED' # BORROWED, RETURNED, OVERDUE
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+    member_id: int
+    borrow_date: datetime
+    due_date: datetime
+    checkout_librarian_id: Optional[int] = None
+    checkin_librarian_id: Optional[int] = None
+    return_date: Optional[datetime] = None
+    renewal_count: int = 0
+    return_condition: Optional[str] = None  # GOOD, DAMAGED, LOST
+    status: str = "BORROWED"                # BORROWED, RETURNED, OVERDUE
 
 
-# ==========================================
-# PHÂN HỆ 4: TIỀN PHẠT, BÁO CÁO & CẤU HÌNH (Người 3 - Bạn)
-# ==========================================
+@dataclass
+class Reservation:
+    """reservations — FIFO hold queue per book title."""
+    reservation_id: Optional[int]
+    book_id: int
+    member_id: int
+    reservation_date: datetime
+    assigned_copy_id: Optional[int] = None
+    hold_until: Optional[datetime] = None
+    status: str = "WAITING"  # WAITING, READY_FOR_PICKUP, FULFILLED, CANCELLED, EXPIRED
+
+
 @dataclass
 class Fine:
-    """Thực thể đại diện cho bảng fines (Khoản tiền phạt)"""
-    fine_id: int
+    """fines"""
+    fine_id: Optional[int]
     loan_id: int
-    user_id: int
-    amount: float
-    fine_reason: str # LATE_RETURN, LOST_BOOK, DAMAGED_BOOK
-    status: str = 'UNPAID' # UNPAID, PAID, WAIVED
+    member_id: int
+    fine_type: str            # OVERDUE, DAMAGED, LOST
+    amount: Decimal
+    overdue_days: int = 0
+    status: str = "UNPAID"    # UNPAID, PAID
     created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+
 
 @dataclass
 class FinePayment:
-    """Thực thể đại diện cho bảng fine_payments (Biên lai thanh toán)"""
-    payment_id: int
+    """fine_payments — one receipt line per paid fine."""
+    payment_id: Optional[int]
     fine_id: int
-    amount_paid: float
-    payment_method: str # CASH, ONLINE
+    payment_method: str       # CASH, ONLINE
+    amount_paid: Decimal
+    receipt_code: str
+    librarian_id: Optional[int] = None
     payment_date: Optional[datetime] = None
-    receipt_number: Optional[str] = None
+
+
+@dataclass
+class Notification:
+    """notifications — in-app inbox and e-mail outbox."""
+    notification_id: Optional[int]
+    user_id: int
+    notification_type: str    # DUE_REMINDER, OVERDUE_ALERT, RESERVATION_READY
+    title: str
+    message: str
+    is_read: bool = False
+    email_sent: bool = False
+    sent_at: Optional[datetime] = None
+
 
 @dataclass
 class SystemConfig:
-    """Thực thể đại diện cho bảng system_configs (Cấu hình hệ thống)"""
+    """system_configs — business thresholds editable by admins (FR-16)."""
     config_key: str
     config_value: str
     description: Optional[str] = None

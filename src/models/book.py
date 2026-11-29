@@ -15,7 +15,7 @@ class BookCopy:
     @property
     def full_location(self) -> str:
         parts = [p for p in [self.floor, self.zone, self.shelf] if p]
-        return " - ".join(parts) if parts else "Chưa xếp kệ"
+        return " - ".join(parts) if parts else "Not shelved"
 
 @dataclass
 class BookTitle:

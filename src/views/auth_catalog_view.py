@@ -1,847 +1,716 @@
+"""Catalog (SCR-02, SCR-06) and user management (UC-12).
+
+The view only calls services (CatalogService, UserService, CirculationService); it contains no SQL.
+Permissions are enforced in the services; the view only hides tabs by role.
+"""
 import tkinter as tk
-from tkinter import ttk, messagebox
-import hashlib
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from tkinter import messagebox, simpledialog, ttk
+from typing import Callable, Optional
 
-class User:
-    def __init__(self, **kwargs):
-        for k, v in kwargs.items():
-            setattr(self, k, v)
+PRIMARY = "#1a362f"
+ACCENT_GREEN = "#1e7e5c"
+ACCENT_BLUE = "#2563eb"
+ACCENT_RED = "#dc2626"
+MUTED = "#5a6b65"
+BG_MAIN = "#f4f7f6"
 
-class Admin(User):
-    pass
+SORT_OPTIONS = {"Title": "title", "Publication year": "year", "Popularity": "popularity"}
+PAGE_SIZE = 30
 
-def _verify_password(plain_password: str, stored_hash: str) -> bool:
-    if not stored_hash:
-        return False
-    if stored_hash.startswith('$2b$') or stored_hash.startswith('$2a$'):
+
+def _fmt_date(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        value = value.date()
+    return value.strftime("%d/%m/%Y") if hasattr(value, "strftime") else str(value)
+
+
+def _parse_date(text: str) -> Optional[date]:
+    text = (text or "").strip()
+    if not text:
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
         try:
-            import bcrypt
-            return bcrypt.checkpw(plain_password.encode('utf-8'), stored_hash.encode('utf-8'))
-        except Exception:
-            return plain_password == '123456'
-    if len(stored_hash) == 64 and all(c in '0123456789abcdefABCDEF' for c in stored_hash):
-        return hashlib.sha256(plain_password.encode('utf-8')).hexdigest().lower() == stored_hash.lower()
-    return plain_password == stored_hash
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    raise ValueError("Dates must be in dd/mm/yyyy format.")
 
-def _hash_new_password(plain_password: str) -> str:
-    try:
-        import bcrypt
-        return bcrypt.hashpw(plain_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-    except Exception:
-        return hashlib.sha256(plain_password.encode('utf-8')).hexdigest()
+
+def _parse_year(text: str) -> Optional[int]:
+    text = (text or "").strip()
+    if not text:
+        return None
+    if not text.isdigit():
+        raise ValueError("Publication year must be a number.")
+    return int(text)
+
 
 class AuthCatalogView(tk.Frame):
-    BG_PRIMARY = '#1a362f'
-    BG_HOVER = '#234940'
-    BG_MAIN = '#f4f7f6'
-    ACCENT_GREEN = '#1e7e5c'
-    ACCENT_BLUE = '#2563eb'
-    ACCENT_RED = '#dc2626'
+    TAB_OPAC, TAB_CATALOG, TAB_USERS = range(3)
 
-    def __init__(self, parent, catalog_service=None, auth_service=None, user_service=None, on_auth_changed=None, default_tab=0):
-        super().__init__(parent, bg=self.BG_MAIN)
+    def __init__(
+        self,
+        parent,
+        catalog_service=None,
+        auth_service=None,
+        user_service=None,
+        circ_service=None,
+        current_user_provider: Optional[Callable[[], object]] = None,
+        on_auth_changed=None,
+        default_tab: int = 0,
+    ):
+        super().__init__(parent, bg=BG_MAIN)
         self.catalog_service = catalog_service
         self.auth_service = auth_service
         self.user_service = user_service
+        self.circ_service = circ_service
+        self._current_user_provider = current_user_provider
         self.on_auth_changed = on_auth_changed
 
-        self.conn = getattr(parent.master, 'conn', None) if hasattr(parent, 'master') else None
-        if not self.conn and hasattr(parent, 'master') and hasattr(parent.master.master, 'conn'):
-            self.conn = parent.master.master.conn
-
-        self.current_user = Admin(
-            user_id=1, username='admin', card_number='LIB-2026-001',
-            full_name='Phùng Gia Phú', email='phu.admin@library.com', role='ADMIN'
-        )
+        self._opac_page = 1
+        self._opac_total = 0
+        self._categories = []          # [(id, name)]
+        self._selected_book_id = None  # catalog management tab
+        self._selected_copy_id = None
+        self._user_page = 1
+        self._user_total = 0
+        self._selected_user_id = None
 
         self._setup_header()
         self._setup_tabs()
+        self.refresh_permissions()
 
         self._load_categories()
         self._search_opac()
-        self._load_mgr_books()
-        self._load_users_grid()
-        self._refresh_account_profile()
-
-        if 0 <= default_tab < 4:
+        if 0 <= default_tab < 3:
             self.notebook.select(default_tab)
 
+    # ------------------------------------------------------------------
+    @property
+    def current_user(self):
+        return self._current_user_provider() if self._current_user_provider else None
+
+    def _role(self) -> str:
+        return getattr(self.current_user, "role", "GUEST") or "GUEST"
+
     def select_mode(self, mode: str):
-        if mode == 'members':
+        if mode == "members" and self._role() == "ADMIN":
             self.notebook.select(self.tab_user_mgr)
-        elif mode == 'account':
-            self.notebook.select(self.tab_account)
+            self._load_users()
         else:
             self.notebook.select(self.tab_opac)
+            self._search_opac()
 
+    def refresh_permissions(self):
+        """Hide tabs by role (UI side of RBAC)."""
+        role = self._role()
+        user = self.current_user
+        self.lbl_session.config(
+            text=f"● {user.full_name} [{role}] — {user.card_number}" if user else "● Guest (not logged in)")
+        self.notebook.tab(self.tab_catalog_mgr, state="normal" if role in ("LIBRARIAN", "ADMIN") else "hidden")
+        self.notebook.tab(self.tab_user_mgr, state="normal" if role == "ADMIN" else "hidden")
+
+    # ------------------------------------------------------------------
+    # Khung chung
+    # ------------------------------------------------------------------
     def _setup_header(self):
-        header = tk.Frame(self, bg=self.BG_PRIMARY, padx=16, pady=10)
-        header.pack(fill='x')
-        tk.Label(header, text='📖 CATALOG, MEMBERS & AUTHENTICATION', font=('Segoe UI', 13, 'bold'), bg=self.BG_PRIMARY, fg='white').pack(side='left')
-        right_box = tk.Frame(header, bg=self.BG_PRIMARY)
-        right_box.pack(side='right')
-        self.lbl_session = tk.Label(
-            right_box,
-            text='',
-            font=('Segoe UI', 10, 'bold'), bg=self.BG_PRIMARY, fg='#a7f3d0'
-        )
-        self.lbl_session.pack(side='left', padx=(0, 12))
-        self.btn_header_logout = tk.Button(
-            right_box, text='🚪 Đăng xuất', bg=self.ACCENT_RED, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._logout_user
-        )
-        self.btn_header_logout.pack(side='left')
-        self._update_session_header()
-
-    def _update_session_header(self):
-        if hasattr(self, 'lbl_session'):
-            if getattr(self.current_user, 'user_id', None):
-                self.lbl_session.config(
-                    text=f'● {self.current_user.full_name} [{self.current_user.role}] — Card: {self.current_user.card_number or "N/A"}',
-                    fg='#a7f3d0'
-                )
-            else:
-                self.lbl_session.config(
-                    text='○ Chưa đăng nhập (Khách / Guest)',
-                    fg='#fde68a'
-                )
-        if hasattr(self, 'btn_header_logout'):
-            if getattr(self.current_user, 'user_id', None):
-                self.btn_header_logout.config(state='normal', text='🚪 Đăng xuất')
-            else:
-                self.btn_header_logout.config(state='disabled', text='Đã đăng xuất')
+        header = tk.Frame(self, bg=PRIMARY, padx=16, pady=10)
+        header.pack(fill="x")
+        tk.Label(header, text="📖 LIBRARY — CATALOG & USERS", font=("Segoe UI", 13, "bold"),
+                 bg=PRIMARY, fg="white").pack(side="left")
+        self.lbl_session = tk.Label(header, text="", font=("Segoe UI", 10, "bold"), bg=PRIMARY, fg="#a7f3d0")
+        self.lbl_session.pack(side="right")
 
     def _setup_tabs(self):
         self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill='both', expand=True, padx=14, pady=12)
+        self.notebook.pack(fill="both", expand=True, padx=14, pady=12)
+        self.tab_opac = tk.Frame(self.notebook, bg=BG_MAIN)
+        self.tab_catalog_mgr = tk.Frame(self.notebook, bg=BG_MAIN)
+        self.tab_user_mgr = tk.Frame(self.notebook, bg=BG_MAIN)
+        self.notebook.add(self.tab_opac, text="Search catalog (OPAC)")
+        self.notebook.add(self.tab_catalog_mgr, text="Titles & copies")
+        self.notebook.add(self.tab_user_mgr, text="Users & roles")
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
-        self.tab_account = tk.Frame(self.notebook, bg=self.BG_MAIN)
-        self.tab_opac = tk.Frame(self.notebook, bg=self.BG_MAIN)
-        self.tab_catalog_mgr = tk.Frame(self.notebook, bg=self.BG_MAIN)
-        self.tab_user_mgr = tk.Frame(self.notebook, bg=self.BG_MAIN)
-
-        self.notebook.add(self.tab_account, text='1. Account & Profile (UC-04..07)')
-        self.notebook.add(self.tab_opac, text='2. OPAC Search (UC-01..02)')
-        self.notebook.add(self.tab_catalog_mgr, text='3. Catalog Management (UC-03)')
-        self.notebook.add(self.tab_user_mgr, text='4. Members & Roles (UC-12)')
-
-        self._build_account_tab()
         self._build_opac_tab()
         self._build_catalog_manager_tab()
         self._build_user_manager_tab()
 
-    def _build_account_tab(self):
-        wrap = tk.Frame(self.tab_account, bg=self.BG_MAIN, padx=16, pady=14)
-        wrap.pack(fill='both', expand=True)
-        wrap.columnconfigure(0, weight=1, uniform='acc')
-        wrap.columnconfigure(1, weight=1, uniform='acc')
+    def _on_tab_changed(self, _e=None):
+        idx = self.notebook.index(self.notebook.select())
+        if idx == self.TAB_CATALOG:
+            self._load_mgr_books()
+        elif idx == self.TAB_USERS:
+            self._load_users()
 
-        left_col = tk.Frame(wrap, bg=self.BG_MAIN)
-        left_col.grid(row=0, column=0, sticky='nsew', padx=(0, 10))
+    @staticmethod
+    def _btn(parent, text, cmd, color=ACCENT_GREEN, **kw):
+        return tk.Button(parent, text=text, command=cmd, bg=color, fg="white", bd=0, padx=12, pady=4,
+                         font=("Segoe UI", 9, "bold"), cursor="hand2", **kw)
 
-        profile_card = tk.Frame(left_col, bg='white', padx=20, pady=16, bd=1, relief='groove')
-        profile_card.pack(fill='x', pady=(0, 14))
+    @staticmethod
+    def _tree(parent, columns, height=14):
+        box = tk.Frame(parent, bg="white")
+        tree = ttk.Treeview(box, columns=[c[0] for c in columns], show="headings", height=height,
+                            selectmode="browse")
+        for key, text, width, anchor in columns:
+            tree.heading(key, text=text)
+            tree.column(key, width=width, minwidth=40, anchor=anchor, stretch=anchor == "w")
+        ys = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=ys.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        box.rowconfigure(0, weight=1)
+        box.columnconfigure(0, weight=1)
+        return box, tree
 
-        tk.Label(profile_card, text='👤 Hồ sơ tài khoản hiện tại', font=('Segoe UI', 12, 'bold'), bg='white', fg='#111827').pack(anchor='w', pady=(0, 10))
+    def _error(self, title, exc):
+        messagebox.showerror(title, str(exc))
 
-        self.acc_vars = {
-            'user_id': tk.StringVar(),
-            'username': tk.StringVar(),
-            'card_number': tk.StringVar(),
-            'role': tk.StringVar(),
-            'status': tk.StringVar(),
-            'full_name': tk.StringVar(),
-            'phone': tk.StringVar(),
-            'email': tk.StringVar(),
-            'address': tk.StringVar(),
-        }
-
-        info_rows = [
-            ('Username:', 'username', True),
-            ('Mã thẻ:', 'card_number', True),
-            ('Vai trò:', 'role', True),
-            ('Trạng thái:', 'status', True),
-            ('Họ và tên:', 'full_name', False),
-            ('Số điện thoại:', 'phone', False),
-            ('Email:', 'email', False),
-            ('Địa chỉ:', 'address', False),
-        ]
-
-        form_grid = tk.Frame(profile_card, bg='white')
-        form_grid.pack(fill='x')
-
-        for idx, (label_text, key, readonly) in enumerate(info_rows):
-            tk.Label(form_grid, text=label_text, font=('Segoe UI', 9, 'bold'), bg='white', fg='#374151').grid(row=idx, column=0, sticky='w', pady=4, padx=(0, 8))
-            ent = tk.Entry(form_grid, textvariable=self.acc_vars[key], width=32, font=('Segoe UI', 9))
-            if readonly:
-                ent.config(state='readonly', readonlybackground='#f3f4f6')
-            ent.grid(row=idx, column=1, sticky='ew', pady=4)
-        form_grid.columnconfigure(1, weight=1)
-
-        btn_profile_bar = tk.Frame(profile_card, bg='white')
-        btn_profile_bar.pack(fill='x', pady=(12, 0))
-        tk.Button(
-            btn_profile_bar, text='💾 Lưu cập nhật hồ sơ', bg=self.ACCENT_GREEN, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=14, pady=6, cursor='hand2', command=self._save_profile
-        ).pack(side='left', padx=(0, 8))
-        tk.Button(
-            btn_profile_bar, text='🔄 Tải lại', bg='#e5e7eb', fg='#111827',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=12, pady=6, cursor='hand2', command=self._refresh_account_profile
-        ).pack(side='left')
-
-        reg_card = tk.Frame(left_col, bg='white', padx=20, pady=14, bd=1, relief='groove')
-        reg_card.pack(fill='x')
-
-        tk.Label(reg_card, text='📝 Register Account (Đăng ký tài khoản mới)', font=('Segoe UI', 11, 'bold'), bg='white', fg='#111827').pack(anchor='w', pady=(0, 8))
-
-        reg_grid = tk.Frame(reg_card, bg='white')
-        reg_grid.pack(fill='x')
-        reg_grid.columnconfigure(1, weight=1)
-
-        tk.Label(reg_grid, text='Username:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=0, column=0, sticky='w', pady=3, padx=(0, 8))
-        self.ent_reg_user = tk.Entry(reg_grid, font=('Segoe UI', 9))
-        self.ent_reg_user.grid(row=0, column=1, sticky='ew', pady=3)
-
-        tk.Label(reg_grid, text='Họ và tên:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=1, column=0, sticky='w', pady=3, padx=(0, 8))
-        self.ent_reg_name = tk.Entry(reg_grid, font=('Segoe UI', 9))
-        self.ent_reg_name.grid(row=1, column=1, sticky='ew', pady=3)
-
-        tk.Label(reg_grid, text='Email:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=2, column=0, sticky='w', pady=3, padx=(0, 8))
-        self.ent_reg_email = tk.Entry(reg_grid, font=('Segoe UI', 9))
-        self.ent_reg_email.grid(row=2, column=1, sticky='ew', pady=3)
-
-        tk.Label(reg_grid, text='Mật khẩu:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=3, column=0, sticky='w', pady=3, padx=(0, 8))
-        self.ent_reg_pw = tk.Entry(reg_grid, show='*', font=('Segoe UI', 9))
-        self.ent_reg_pw.grid(row=3, column=1, sticky='ew', pady=3)
-
-        tk.Button(
-            reg_card, text='➕ Register Account', bg=self.ACCENT_BLUE, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=14, pady=6, cursor='hand2', command=self._register_account
-        ).pack(anchor='w', pady=(10, 0))
-
-        right_col = tk.Frame(wrap, bg=self.BG_MAIN)
-        right_col.grid(row=0, column=1, sticky='nsew', padx=(10, 0))
-
-        login_card = tk.Frame(right_col, bg='white', padx=20, pady=16, bd=1, relief='groove')
-        login_card.pack(fill='x', pady=(0, 14))
-
-        tk.Label(login_card, text='🔐 Đăng nhập / Đăng xuất', font=('Segoe UI', 11, 'bold'), bg='white', fg='#111827').pack(anchor='w', pady=(0, 10))
-
-        tk.Label(login_card, text='Username / Email / Card:', font=('Segoe UI', 9, 'bold'), bg='white').pack(anchor='w')
-        self.ent_login_id = tk.Entry(login_card, font=('Segoe UI', 9))
-        self.ent_login_id.pack(fill='x', pady=(2, 8))
-        self.ent_login_id.insert(0, 'admin')
-
-        tk.Label(login_card, text='Mật khẩu:', font=('Segoe UI', 9, 'bold'), bg='white').pack(anchor='w')
-        self.ent_login_pw = tk.Entry(login_card, show='*', font=('Segoe UI', 9))
-        self.ent_login_pw.pack(fill='x', pady=(2, 10))
-        self.ent_login_pw.insert(0, '123456')
-
-        login_btns = tk.Frame(login_card, bg='white')
-        login_btns.pack(fill='x')
-        tk.Button(
-            login_btns, text='🔑 Đăng nhập', bg=self.ACCENT_BLUE, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=14, pady=6, cursor='hand2', command=self._login_user
-        ).pack(side='left', padx=(0, 8))
-        tk.Button(
-            login_btns, text='🚪 Đăng xuất', bg=self.ACCENT_RED, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=12, pady=6, cursor='hand2', command=self._logout_user
-        ).pack(side='left', padx=(0, 8))
-        tk.Button(
-            login_btns, text='↩️ Tài khoản mặc định', bg='#f3f4f6', fg='#374151',
-            font=('Segoe UI', 9), bd=0, padx=10, pady=6, cursor='hand2', command=self._reset_default_session
-        ).pack(side='left')
-
-        pw_card = tk.Frame(right_col, bg='white', padx=20, pady=16, bd=1, relief='groove')
-        pw_card.pack(fill='x')
-
-        tk.Label(pw_card, text='🔑 Đổi mật khẩu', font=('Segoe UI', 11, 'bold'), bg='white', fg='#111827').pack(anchor='w', pady=(0, 10))
-
-        tk.Label(pw_card, text='Mật khẩu hiện tại:', font=('Segoe UI', 9, 'bold'), bg='white').pack(anchor='w')
-        self.ent_old_pw = tk.Entry(pw_card, show='*', font=('Segoe UI', 9))
-        self.ent_old_pw.pack(fill='x', pady=(2, 8))
-
-        tk.Label(pw_card, text='Mật khẩu mới:', font=('Segoe UI', 9, 'bold'), bg='white').pack(anchor='w')
-        self.ent_new_pw = tk.Entry(pw_card, show='*', font=('Segoe UI', 9))
-        self.ent_new_pw.pack(fill='x', pady=(2, 8))
-
-        tk.Label(pw_card, text='Xác nhận mật khẩu mới:', font=('Segoe UI', 9, 'bold'), bg='white').pack(anchor='w')
-        self.ent_confirm_pw = tk.Entry(pw_card, show='*', font=('Segoe UI', 9))
-        self.ent_confirm_pw.pack(fill='x', pady=(2, 10))
-
-        tk.Button(
-            pw_card, text='🛡️ Cập nhật mật khẩu', bg=self.BG_PRIMARY, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=14, pady=6, cursor='hand2', command=self._change_password
-        ).pack(anchor='w')
-
-    def _register_account(self):
-        username = self.ent_reg_user.get().strip()
-        full_name = self.ent_reg_name.get().strip()
-        email = self.ent_reg_email.get().strip()
-        password = self.ent_reg_pw.get()
-
-        if not username or not full_name or not email or not password:
-            messagebox.showwarning('Thiếu thông tin', 'Vui lòng nhập đầy đủ Username, Họ tên, Email và Mật khẩu.')
-            return
-        if '@' not in email or '.' not in email.split('@')[-1]:
-            messagebox.showwarning('Email không hợp lệ', 'Vui lòng nhập đúng định dạng email.')
-            return
-        if len(password) < 6:
-            messagebox.showwarning('Mật khẩu yếu', 'Mật khẩu phải có ít nhất 6 ký tự.')
-            return
-
-        if not self.conn:
-            messagebox.showwarning('Chưa có CSDL', 'Không tìm thấy kết nối cơ sở dữ liệu.')
-            return
-
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute('SELECT user_id FROM users WHERE username = ? OR email = ?', (username, email))
-            if cursor.fetchone():
-                messagebox.showerror('Trùng tài khoản', 'Username hoặc Email đã tồn tại.')
-                return
-
-            cursor.execute('SELECT ISNULL(MAX(user_id), 0) + 1 FROM users')
-            next_id = int(cursor.fetchone()[0])
-            card_no = f'MEM-2026-{next_id:03d}'
-            pw_hash = _hash_new_password(password)
-
-            cursor.execute(
-                'INSERT INTO users (username, password_hash, full_name, email, role, status, card_number) VALUES (?, ?, ?, ?, \'MEMBER\', \'ACTIVE\', ?)',
-                (username, pw_hash, full_name, email, card_no)
-            )
-            self.conn.commit()
-            self._load_users_grid()
-
-            self.ent_reg_user.delete(0, tk.END)
-            self.ent_reg_name.delete(0, tk.END)
-            self.ent_reg_email.delete(0, tk.END)
-            self.ent_reg_pw.delete(0, tk.END)
-            messagebox.showinfo('Đăng ký thành công', f'Đã tạo tài khoản {username} (Mã thẻ: {card_no}).')
-        except Exception as e:
-            messagebox.showerror('Lỗi đăng ký', f'Không thể đăng ký tài khoản:\n{e}')
-
-    def _refresh_account_profile(self):
-        uid = getattr(self.current_user, 'user_id', None)
-        if not uid:
-            self.acc_vars['user_id'].set('')
-            self.acc_vars['username'].set('guest')
-            self.acc_vars['card_number'].set('')
-            self.acc_vars['role'].set('GUEST')
-            self.acc_vars['status'].set('SIGNED_OUT')
-            self.acc_vars['full_name'].set('')
-            self.acc_vars['phone'].set('')
-            self.acc_vars['email'].set('')
-            self.acc_vars['address'].set('')
-            self._update_session_header()
-            return
-
-        if not self.conn:
-            self.acc_vars['user_id'].set(str(uid))
-            self.acc_vars['username'].set(getattr(self.current_user, 'username', 'admin'))
-            self.acc_vars['card_number'].set(getattr(self.current_user, 'card_number', ''))
-            self.acc_vars['role'].set(getattr(self.current_user, 'role', 'ADMIN'))
-            self.acc_vars['status'].set('ACTIVE')
-            self.acc_vars['full_name'].set(getattr(self.current_user, 'full_name', ''))
-            self.acc_vars['email'].set(getattr(self.current_user, 'email', ''))
-            self._update_session_header()
-            return
-
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                'SELECT user_id, username, full_name, phone, email, address, role, status, card_number FROM users WHERE user_id = ?',
-                (uid,)
-            )
-            row = cursor.fetchone()
-            if row:
-                self.acc_vars['user_id'].set(str(row[0] or ''))
-                self.acc_vars['username'].set(str(row[1] or ''))
-                self.acc_vars['full_name'].set(str(row[2] or ''))
-                self.acc_vars['phone'].set(str(row[3] or ''))
-                self.acc_vars['email'].set(str(row[4] or ''))
-                self.acc_vars['address'].set(str(row[5] or ''))
-                self.acc_vars['role'].set(str(row[6] or ''))
-                self.acc_vars['status'].set(str(row[7] or ''))
-                self.acc_vars['card_number'].set(str(row[8] or ''))
-                self.current_user.full_name = row[2] or self.current_user.full_name
-                self.current_user.email = row[4] or self.current_user.email
-                self.current_user.role = row[6] or self.current_user.role
-                self.current_user.card_number = row[8] or self.current_user.card_number
-                self._update_session_header()
-        except Exception as e:
-            print('Lỗi tải hồ sơ tài khoản:', e)
-
-    def _save_profile(self):
-        if not getattr(self.current_user, 'user_id', None):
-            messagebox.showwarning('Chưa đăng nhập', 'Vui lòng đăng nhập trước khi cập nhật hồ sơ.')
-            return
-
-        full_name = self.acc_vars['full_name'].get().strip()
-        email = self.acc_vars['email'].get().strip()
-        phone = self.acc_vars['phone'].get().strip()
-        address = self.acc_vars['address'].get().strip()
-
-        if not full_name or not email:
-            messagebox.showwarning('Thiếu thông tin', 'Họ và tên và Email không được để trống.')
-            return
-
-        uid = getattr(self.current_user, 'user_id', 1)
-        if not self.conn:
-            self.current_user.full_name = full_name
-            self.current_user.email = email
-            self._update_session_header()
-            messagebox.showinfo('Thành công', 'Đã cập nhật hồ sơ trên giao diện.')
-            return
-
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                'UPDATE users SET full_name = ?, phone = ?, email = ?, address = ? WHERE user_id = ?',
-                (full_name, phone, email, address, uid)
-            )
-            self.conn.commit()
-            self._refresh_account_profile()
-            self._load_users_grid()
-            if callable(self.on_auth_changed):
-                self.on_auth_changed(self.current_user)
-            messagebox.showinfo('Thành công', 'Đã lưu cập nhật hồ sơ vào cơ sở dữ liệu.')
-        except Exception as e:
-            messagebox.showerror('Lỗi cập nhật', f'Không thể lưu hồ sơ:\n{e}')
-
-    def _login_user(self):
-        identifier = self.ent_login_id.get().strip()
-        password = self.ent_login_pw.get()
-
-        if not identifier or not password:
-            messagebox.showwarning('Thiếu thông tin', 'Vui lòng nhập tài khoản và mật khẩu.')
-            return
-
-        if not self.conn:
-            messagebox.showwarning('Chưa có CSDL', 'Không tìm thấy kết nối cơ sở dữ liệu.')
-            return
-
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                'SELECT user_id, username, password_hash, full_name, email, role, status, card_number FROM users WHERE username = ? OR email = ? OR card_number = ?',
-                (identifier, identifier, identifier)
-            )
-            row = cursor.fetchone()
-            if not row:
-                messagebox.showerror('Đăng nhập thất bại', 'Tài khoản không tồn tại.')
-                return
-
-            uid, uname, pw_hash, fname, mail, role, status, card_no = row
-            if str(status).upper() != 'ACTIVE':
-                messagebox.showerror('Tài khoản bị khóa', f'Tài khoản đang ở trạng thái {status}.')
-                return
-
-            if not _verify_password(password, pw_hash or ''):
-                messagebox.showerror('Đăng nhập thất bại', 'Sai mật khẩu.')
-                return
-
-            self.current_user = Admin(
-                user_id=uid, username=uname, full_name=fname,
-                email=mail, role=role, card_number=card_no
-            )
-            self._update_session_header()
-            self._refresh_account_profile()
-            if callable(self.on_auth_changed):
-                self.on_auth_changed(self.current_user)
-            messagebox.showinfo('Đăng nhập thành công', f'Xin chào {fname} [{role}]!')
-        except Exception as e:
-            messagebox.showerror('Lỗi đăng nhập', f'Có lỗi xảy ra:\n{e}')
-
-    def _logout_user(self):
-        if not getattr(self.current_user, 'user_id', None):
-            messagebox.showinfo('Thông báo', 'Bạn hiện đang ở chế độ khách (chưa đăng nhập).')
-            return
-        self.current_user = User(
-            user_id=None, username='guest', card_number='',
-            full_name='Khách', email='', role='GUEST'
-        )
-        self.ent_login_pw.delete(0, tk.END)
-        self._refresh_account_profile()
-        if callable(self.on_auth_changed):
-            self.on_auth_changed(self.current_user)
-        messagebox.showinfo('Đã đăng xuất', 'Bạn đã đăng xuất khỏi tài khoản hiện tại.')
-
-    def _reset_default_session(self):
-        self.current_user = Admin(
-            user_id=1, username='admin', card_number='LIB-2026-001',
-            full_name='Phùng Gia Phú', email='phu.admin@library.com', role='ADMIN'
-        )
-        self._refresh_account_profile()
-        if callable(self.on_auth_changed):
-            self.on_auth_changed(self.current_user)
-
-    def _change_password(self):
-        if not getattr(self.current_user, 'user_id', None):
-            messagebox.showwarning('Chưa đăng nhập', 'Vui lòng đăng nhập trước khi đổi mật khẩu.')
-            return
-
-        old_pw = self.ent_old_pw.get()
-        new_pw = self.ent_new_pw.get()
-        confirm_pw = self.ent_confirm_pw.get()
-
-        if not old_pw or not new_pw or not confirm_pw:
-            messagebox.showwarning('Thiếu thông tin', 'Vui lòng nhập đầy đủ các trường mật khẩu.')
-            return
-        if len(new_pw) < 6:
-            messagebox.showwarning('Mật khẩu yếu', 'Mật khẩu mới phải có ít nhất 6 ký tự.')
-            return
-        if new_pw != confirm_pw:
-            messagebox.showerror('Không khớp', 'Mật khẩu mới và xác nhận mật khẩu không khớp.')
-            return
-
-        if not self.conn:
-            messagebox.showinfo('Thành công', 'Mật khẩu đã được cập nhật.')
-            self.ent_old_pw.delete(0, tk.END)
-            self.ent_new_pw.delete(0, tk.END)
-            self.ent_confirm_pw.delete(0, tk.END)
-            return
-
-        try:
-            uid = getattr(self.current_user, 'user_id', 1)
-            cursor = self.conn.cursor()
-            cursor.execute('SELECT password_hash FROM users WHERE user_id = ?', (uid,))
-            row = cursor.fetchone()
-            if not row or not _verify_password(old_pw, row[0] or ''):
-                messagebox.showerror('Lỗi', 'Mật khẩu hiện tại không chính xác.')
-                return
-
-            new_hash = _hash_new_password(new_pw)
-            cursor.execute('UPDATE users SET password_hash = ? WHERE user_id = ?', (new_hash, uid))
-            self.conn.commit()
-            self.ent_old_pw.delete(0, tk.END)
-            self.ent_new_pw.delete(0, tk.END)
-            self.ent_confirm_pw.delete(0, tk.END)
-            messagebox.showinfo('Thành công', 'Đổi mật khẩu thành công!')
-        except Exception as e:
-            messagebox.showerror('Lỗi đổi mật khẩu', f'Không thể đổi mật khẩu:\n{e}')
-
+    # ==================================================================
+    # TAB 1: OPAC (UC-01, UC-02)
+    # ==================================================================
     def _build_opac_tab(self):
-        filter_bar = tk.Frame(self.tab_opac, bg='white', padx=10, pady=10, bd=1, relief='groove')
-        filter_bar.pack(fill='x', padx=10, pady=8)
+        bar = tk.Frame(self.tab_opac, bg="white", padx=10, pady=10, bd=1, relief="groove")
+        bar.pack(fill="x", padx=10, pady=8)
 
-        tk.Label(filter_bar, text='Keyword:', bg='white', font=('Segoe UI', 9, 'bold')).grid(row=0, column=0, padx=4)
-        self.ent_opac_kw = tk.Entry(filter_bar, width=28)
-        self.ent_opac_kw.grid(row=0, column=1, padx=4)
+        def lbl(text, row, col):
+            tk.Label(bar, text=text, bg="white", font=("Segoe UI", 9, "bold")).grid(
+                row=row, column=col, padx=4, pady=2, sticky="w")
 
-        tk.Label(filter_bar, text='Category:', bg='white', font=('Segoe UI', 9, 'bold')).grid(row=0, column=2, padx=4)
-        self.cmb_opac_cat = ttk.Combobox(filter_bar, state='readonly', width=20)
-        self.cmb_opac_cat.grid(row=0, column=3, padx=4)
+        lbl("Keyword:", 0, 0)
+        self.ent_opac_kw = tk.Entry(bar, width=40)
+        self.ent_opac_kw.grid(row=0, column=1, columnspan=3, padx=4, sticky="w")
+        self.ent_opac_kw.bind("<Return>", lambda e: self._search_opac(reset_page=True))
+        tk.Label(bar, text="(title, author, ISBN or category)", bg="white", fg=MUTED,
+                 font=("Segoe UI", 8)).grid(row=0, column=4, columnspan=3, sticky="w")
+        self._btn(bar, "🔍 Search", lambda: self._search_opac(reset_page=True)).grid(row=0, column=7, padx=6)
+        lbl("Category:", 1, 0)
+        self.cmb_opac_cat = ttk.Combobox(bar, state="readonly", width=22)
+        self.cmb_opac_cat.grid(row=1, column=1, padx=4, sticky="w")
+        lbl("Year:", 1, 2)
+        self.ent_opac_year = tk.Entry(bar, width=6)
+        self.ent_opac_year.grid(row=1, column=3, padx=4, sticky="w")
+        lbl("Sort by:", 1, 4)
+        self.cmb_opac_sort = ttk.Combobox(bar, state="readonly", width=12, values=list(SORT_OPTIONS))
+        self.cmb_opac_sort.current(0)
+        self.cmb_opac_sort.grid(row=1, column=5, padx=4, sticky="w")
+        self.cmb_opac_dir = ttk.Combobox(bar, state="readonly", width=6, values=["Asc", "Desc"])
+        self.cmb_opac_dir.current(0)
+        self.cmb_opac_dir.grid(row=1, column=6, padx=4, sticky="w")
+        for cmb in (self.cmb_opac_cat, self.cmb_opac_sort, self.cmb_opac_dir):
+            cmb.bind("<<ComboboxSelected>>", lambda e: self._search_opac(reset_page=True))
 
-        tk.Button(filter_bar, text='🔍 Search', bg=self.ACCENT_GREEN, fg='white', bd=0, padx=12, pady=4, command=self._search_opac).grid(row=0, column=6, padx=6)
+        cols = [("isbn", "ISBN", 120, "center"), ("title", "Title", 280, "w"), ("author", "Author", 180, "w"),
+                ("category", "Category", 150, "w"), ("year", "Year", 60, "center"),
+                ("avail", "Available / Total", 110, "center")]
+        box, self.tree_opac = self._tree(self.tab_opac, cols, height=16)
+        box.pack(fill="both", expand=True, padx=10)
+        self.tree_opac.bind("<Double-1>", lambda e: self._show_book_details())
+        self.tree_opac.bind("<<TreeviewSelect>>", self._on_opac_select)
+        self.tree_opac.tag_configure("none", foreground=ACCENT_RED)
 
-        cols = ('id', 'isbn', 'title', 'author', 'category', 'year', 'avail')
-        self.tree_opac = ttk.Treeview(self.tab_opac, columns=cols, show='headings', height=16)
-        for col, text, w in [('id', 'ID', 45), ('isbn', 'ISBN', 125), ('title', 'Book Title', 280), ('author', 'Author', 180), ('category', 'Category', 135), ('year', 'Year', 70), ('avail', 'Available / Total', 110)]:
-            self.tree_opac.heading(col, text=text)
-            self.tree_opac.column(col, width=w, anchor='center' if col in ('id', 'year', 'avail') else 'w')
-        self.tree_opac.pack(fill='both', expand=True, padx=10, pady=(0, 10))
+        foot = tk.Frame(self.tab_opac, bg=BG_MAIN)
+        foot.pack(fill="x", padx=10, pady=8)
+        self.lbl_opac_info = tk.Label(foot, text="", bg=BG_MAIN, fg=MUTED, font=("Segoe UI", 9))
+        self.lbl_opac_info.pack(side="left")
+        self.btn_reserve = self._btn(foot, "🔖 Reserve Book", self._reserve_selected, ACCENT_BLUE, state="disabled")
+        self.btn_reserve.pack(side="right", padx=4)
+        self._btn(foot, "View details", self._show_book_details, PRIMARY).pack(side="right", padx=4)
+        self._btn(foot, "Next ▶", lambda: self._change_opac_page(1), "#6b7280").pack(side="right", padx=4)
+        self._btn(foot, "◀ Previous", lambda: self._change_opac_page(-1), "#6b7280").pack(side="right", padx=4)
 
     def _load_categories(self):
-        self.cmb_opac_cat['values'] = ['All', 'Khoa học Máy tính', 'Tâm lý học', 'Kinh tế & Quản trị', 'Tiểu thuyết viễn tưởng', 'Văn học Việt Nam', 'Lịch sử & Khoa học', 'Kỹ năng sống']
+        try:
+            self._categories = self.catalog_service.get_categories() if self.catalog_service else []
+        except Exception as exc:
+            self._categories = []
+            print("Failed to load categories:", exc)
+        self.cmb_opac_cat["values"] = ["All"] + [name for _, name in self._categories]
         self.cmb_opac_cat.current(0)
+        if hasattr(self, "cmb_book_cat"):
+            self.cmb_book_cat["values"] = [name for _, name in self._categories]
 
-    def _search_opac(self):
-        for item in self.tree_opac.get_children():
-            self.tree_opac.delete(item)
-        if not self.conn:
+    def _change_opac_page(self, delta):
+        pages = max(1, -(-self._opac_total // PAGE_SIZE))
+        new_page = min(max(1, self._opac_page + delta), pages)
+        if new_page != self._opac_page:
+            self._opac_page = new_page
+            self._search_opac()
+
+    def _search_opac(self, reset_page: bool = False):
+        if reset_page:
+            self._opac_page = 1
+        self.tree_opac.delete(*self.tree_opac.get_children())
+        self.btn_reserve.config(state="disabled")
+        if not self.catalog_service:
             return
         try:
-            cursor = self.conn.cursor()
-            kw = self.ent_opac_kw.get().strip()
-            cat = self.cmb_opac_cat.get().strip()
+            cat_idx = self.cmb_opac_cat.current()
+            category_id = self._categories[cat_idx - 1][0] if cat_idx > 0 else None
+            books, total = self.catalog_service.browse_or_search(
+                keyword=self.ent_opac_kw.get().strip() or None,
+                category_id=category_id,
+                publication_year=_parse_year(self.ent_opac_year.get()),
+                sort_by=SORT_OPTIONS.get(self.cmb_opac_sort.get(), "title"),
+                sort_dir="DESC" if self.cmb_opac_dir.get() == "Desc" else "ASC",
+                page=self._opac_page,
+                page_size=PAGE_SIZE,
+            )
+        except Exception as exc:
+            self._error("Search failed", exc)
+            return
 
-            query = '''
-                SELECT b.title_id, '978-0' + CAST(b.title_id AS VARCHAR), b.title, a.author_name, c.name, b.publish_year,
-                (SELECT COUNT(*) FROM book_copies WHERE title_id = b.title_id AND status = 'AVAILABLE') AS avail,
-                (SELECT COUNT(*) FROM book_copies WHERE title_id = b.title_id) AS total
-                FROM book_titles b
-                LEFT JOIN book_authors ba ON b.title_id = ba.title_id
-                LEFT JOIN authors a ON ba.author_id = a.author_id
-                LEFT JOIN categories c ON b.category_id = c.category_id
-                WHERE (b.title LIKE ? OR a.author_name LIKE ?)
-            '''
-            params = [f'%{kw}%', f'%{kw}%']
-            if cat != 'All':
-                query += ' AND c.name = ?'
-                params.append(cat)
+        self._opac_total = total
+        for b in books:
+            self.tree_opac.insert("", tk.END, iid=str(b.book_id), tags=("none",) if b.available_copies == 0 else (),
+                                  values=(b.isbn, b.title, b.author_names or "", b.category_name or "",
+                                          b.publication_year or "", f"{b.available_copies} / {b.total_copies}"))
+        if total == 0:
+            self.lbl_opac_info.config(text="No matching books found in the catalog. Try broader search criteria.",
+                                      fg=ACCENT_RED)
+        else:
+            pages = max(1, -(-total // PAGE_SIZE))
+            self.lbl_opac_info.config(text=f"{total} title(s) · Page {self._opac_page}/{pages}"
+                                      " · Double-click a row for details", fg=MUTED)
 
-            cursor.execute(query, params)
-            for r in cursor.fetchall():
-                avail_str = f'{r[6]} / {r[7]}'
-                self.tree_opac.insert('', tk.END, values=(r[0], r[1], r[2], r[3], r[4], r[5], avail_str))
-        except Exception as e:
-            print('Lỗi Search OPAC:', e)
+    def _on_opac_select(self, _e=None):
+        sel = self.tree_opac.selection()
+        if not sel:
+            self.btn_reserve.config(state="disabled")
+            return
+        avail = str(self.tree_opac.item(sel[0])["values"][5]).split("/")[0].strip()
+        self.btn_reserve.config(state="normal" if avail == "0" else "disabled")
 
+    def _show_book_details(self):
+        sel = self.tree_opac.selection()
+        if not sel:
+            messagebox.showinfo("Book details", "Select a title first.")
+            return
+        try:
+            book = self.catalog_service.get_book_details(int(sel[0]))
+        except Exception as exc:
+            self._error("Could not load details", exc)
+            return
+        if not book:
+            return
+
+        win = tk.Toplevel(self)
+        win.title(book.title)
+        win.geometry("640x460")
+        win.configure(bg="white")
+        info = tk.Frame(win, bg="white", padx=16, pady=12)
+        info.pack(fill="x")
+        tk.Label(info, text=book.title, font=("Segoe UI", 14, "bold"), bg="white", fg=PRIMARY,
+                 wraplength=600, justify="left").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        rows = [("ISBN", book.isbn), ("Author(s)", book.author_names or "—"), ("Category", book.category_name or "—"),
+                ("Publisher", book.publisher_name or "—"), ("Year", book.publication_year or "—"),
+                ("Cover price", f"{float(book.cover_price):,.0f} VND"),
+                ("Availability", f"{book.available_copies} of {book.total_copies} copies on the shelf")]
+        for i, (k, v) in enumerate(rows, start=1):
+            tk.Label(info, text=k + ":", font=("Segoe UI", 9, "bold"), bg="white").grid(row=i, column=0, sticky="w")
+            tk.Label(info, text=str(v), font=("Segoe UI", 9), bg="white").grid(row=i, column=1, sticky="w", padx=8)
+        tk.Label(info, text=book.summary or "", font=("Segoe UI", 9, "italic"), bg="white", fg=MUTED,
+                 wraplength=600, justify="left").grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=6)
+
+        cols = [("barcode", "Barcode", 110, "center"), ("loc", "Location (Floor - Zone - Shelf)", 260, "w"),
+                ("status", "Status", 120, "center")]
+        box, tree = self._tree(win, cols, height=6)
+        box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        for c in book.copies:
+            tree.insert("", tk.END, values=(c.barcode, c.full_location, c.status))
+
+    def _reserve_selected(self):
+        sel = self.tree_opac.selection()
+        if not sel or not self.circ_service:
+            return
+        isbn = str(self.tree_opac.item(sel[0])["values"][0])
+        user = self.current_user
+        if user is not None and user.role == "MEMBER":
+            member_ref = user.user_id
+        else:
+            member_ref = simpledialog.askstring("Reserve book", "Card number of the member making the reservation:", parent=self)
+            if not member_ref:
+                return
+        try:
+            res = self.circ_service.reserve_book(member_ref, isbn)
+            messagebox.showinfo("Reservation placed",
+                                f"'{res['title']}' has been reserved.\nQueue position: {res['queue_position']}")
+        except Exception as exc:
+            self._error("Reservation failed", exc)
+
+    # ==================================================================
+    # TAB 2: BOOK TITLES & PHYSICAL COPIES (UC-03)
+    # ==================================================================
     def _build_catalog_manager_tab(self):
-        tk.Label(self.tab_catalog_mgr, text='Catalog & Physical Copy Management (UC-03)', font=('Segoe UI', 12, 'bold'), bg=self.BG_MAIN).pack(anchor='w', padx=16, pady=12)
+        tab = self.tab_catalog_mgr
+        tab.columnconfigure(0, weight=3)
+        tab.columnconfigure(1, weight=2)
+        tab.rowconfigure(1, weight=1)
+        tab.rowconfigure(3, weight=1)
 
-        form_bar = tk.Frame(self.tab_catalog_mgr, bg='white', padx=12, pady=10, bd=1, relief='groove')
-        form_bar.pack(fill='x', padx=16, pady=(0, 8))
-        form_bar.columnconfigure(1, weight=1)
-        form_bar.columnconfigure(3, weight=1)
+        # --- Title list ---
+        top = tk.Frame(tab, bg=BG_MAIN)
+        top.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
+        tk.Label(top, text="Titles", font=("Segoe UI", 11, "bold"), bg=BG_MAIN, fg=PRIMARY).pack(side="left")
+        self.ent_mgr_kw = tk.Entry(top, width=24)
+        self.ent_mgr_kw.pack(side="left", padx=8)
+        self.ent_mgr_kw.bind("<Return>", lambda e: self._load_mgr_books())
+        self._btn(top, "Filter", self._load_mgr_books).pack(side="left")
 
-        tk.Label(form_bar, text='Tên sách:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=0, column=0, sticky='w', padx=(0, 4), pady=3)
-        self.ent_cat_title = tk.Entry(form_bar, font=('Segoe UI', 9))
-        self.ent_cat_title.grid(row=0, column=1, sticky='ew', padx=(0, 12), pady=3)
+        cols = [("id", "ID", 40, "center"), ("isbn", "ISBN", 115, "center"), ("title", "Title", 180, "w"),
+                ("author", "Author", 120, "w"), ("year", "Year", 50, "center"), ("copies", "Avail/Total", 75, "center")]
+        box, self.tree_cat_mgr = self._tree(tab, cols, height=12)
+        box.grid(row=1, column=0, sticky="nsew", padx=10)
+        self.tree_cat_mgr.bind("<<TreeviewSelect>>", self._on_mgr_book_select)
 
-        tk.Label(form_bar, text='NXB:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=0, column=2, sticky='w', padx=(0, 4), pady=3)
-        self.ent_cat_pub = tk.Entry(form_bar, font=('Segoe UI', 9))
-        self.ent_cat_pub.grid(row=0, column=3, sticky='ew', pady=3)
+        # --- Title form ---
+        form = tk.LabelFrame(tab, text=" Title details ", bg="white", font=("Segoe UI", 10, "bold"),
+                             padx=10, pady=8)
+        form.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=10, pady=(10, 0))
+        self.book_fields = {}
+        specs = [("isbn", "ISBN *"), ("title", "Title *"), ("authors", "Authors (comma separated)"),
+                 ("category", "Category"), ("publisher", "Publisher"), ("year", "Publication year"),
+                 ("price", "Cover price (VND)")]
+        for i, (key, label) in enumerate(specs):
+            tk.Label(form, text=label, bg="white", font=("Segoe UI", 9)).grid(row=i, column=0, sticky="w", pady=2)
+            if key == "category":
+                w = ttk.Combobox(form, width=30)
+                self.cmb_book_cat = w
+            else:
+                w = tk.Entry(form, width=33)
+            w.grid(row=i, column=1, sticky="ew", pady=2)
+            self.book_fields[key] = w
+        tk.Label(form, text="Summary", bg="white", font=("Segoe UI", 9)).grid(row=len(specs), column=0, sticky="nw")
+        self.txt_summary = tk.Text(form, width=33, height=4, font=("Segoe UI", 9))
+        self.txt_summary.grid(row=len(specs), column=1, sticky="ew", pady=2)
+        btns = tk.Frame(form, bg="white")
+        btns.grid(row=len(specs) + 1, column=0, columnspan=2, pady=(8, 0))
+        self._btn(btns, "＋ New", self._clear_book_form, "#6b7280").pack(side="left", padx=3)
+        self._btn(btns, "💾 Save", self._save_book).pack(side="left", padx=3)
+        self._btn(btns, "🗑 Soft delete", self._soft_delete_book, ACCENT_RED).pack(side="left", padx=3)
 
-        tk.Label(form_bar, text='Năm XB:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=1, column=0, sticky='w', padx=(0, 4), pady=3)
-        self.ent_cat_year = tk.Entry(form_bar, font=('Segoe UI', 9))
-        self.ent_cat_year.grid(row=1, column=1, sticky='ew', padx=(0, 12), pady=3)
+        # --- Physical copies ---
+        tk.Label(tab, text="Physical copies of the selected title", font=("Segoe UI", 11, "bold"),
+                 bg=BG_MAIN, fg=PRIMARY).grid(row=2, column=0, sticky="w", padx=10, pady=(10, 4))
+        cols = [("id", "ID", 45, "center"), ("barcode", "Barcode", 110, "center"), ("floor", "Floor", 60, "center"),
+                ("zone", "Zone", 60, "center"), ("shelf", "Shelf", 70, "center"), ("status", "Status", 100, "center")]
+        box, self.tree_copies = self._tree(tab, cols, height=6)
+        box.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        self.tree_copies.bind("<<TreeviewSelect>>", self._on_copy_select)
 
-        tk.Label(form_bar, text='Mô tả:', font=('Segoe UI', 9, 'bold'), bg='white').grid(row=1, column=2, sticky='w', padx=(0, 4), pady=3)
-        self.ent_cat_desc = tk.Entry(form_bar, font=('Segoe UI', 9))
-        self.ent_cat_desc.grid(row=1, column=3, sticky='ew', pady=3)
-
-        btn_bar = tk.Frame(form_bar, bg='white')
-        btn_bar.grid(row=2, column=0, columnspan=4, sticky='w', pady=(8, 0))
-
-        tk.Button(
-            btn_bar, text='➕ Thêm đầu sách', bg=self.ACCENT_GREEN, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._add_catalog_book
-        ).pack(side='left', padx=(0, 8))
-
-        tk.Button(
-            btn_bar, text='✏️ Cập nhật đầu sách', bg=self.ACCENT_BLUE, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._update_catalog_book
-        ).pack(side='left', padx=(0, 8))
-
-        tk.Button(
-            btn_bar, text='🗑️ Xóa đầu sách', bg=self.ACCENT_RED, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._delete_catalog_book
-        ).pack(side='left', padx=(0, 8))
-
-        tk.Button(
-            btn_bar, text='🧹 Xóa trắng form', bg='#f3f4f6', fg='#374151',
-            font=('Segoe UI', 9), bd=0, padx=10, pady=4, cursor='hand2', command=self._clear_catalog_form
-        ).pack(side='left', padx=(0, 8))
-
-        tk.Button(
-            btn_bar, text='♻️ Làm mới', bg='#e5e7eb', fg='#111827',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._load_mgr_books
-        ).pack(side='left')
-
-        cols = ('id', 'title', 'publisher', 'year', 'desc')
-        self.tree_cat_mgr = ttk.Treeview(self.tab_catalog_mgr, columns=cols, show='headings', height=13)
-        for col, text, w in [('id', 'ID', 50), ('title', 'Title', 300), ('publisher', 'Publisher', 150), ('year', 'Year', 80), ('desc', 'Description', 350)]:
-            self.tree_cat_mgr.heading(col, text=text)
-            self.tree_cat_mgr.column(col, width=w)
-        self.tree_cat_mgr.pack(fill='both', expand=True, padx=16, pady=(0, 10))
-        self.tree_cat_mgr.bind('<<TreeviewSelect>>', self._on_select_catalog_book)
-
-    def _clear_catalog_form(self):
-        self.ent_cat_title.delete(0, tk.END)
-        self.ent_cat_pub.delete(0, tk.END)
-        self.ent_cat_year.delete(0, tk.END)
-        self.ent_cat_desc.delete(0, tk.END)
-
-    def _on_select_catalog_book(self, event=None):
-        sel = self.tree_cat_mgr.selection()
-        if not sel:
-            return
-        vals = self.tree_cat_mgr.item(sel[0], 'values')
-        self._clear_catalog_form()
-        self.ent_cat_title.insert(0, str(vals[1] or ''))
-        self.ent_cat_pub.insert(0, str(vals[2] or ''))
-        self.ent_cat_year.insert(0, str(vals[3] or ''))
-        self.ent_cat_desc.insert(0, str(vals[4] or ''))
-
-    def _add_catalog_book(self):
-        title = self.ent_cat_title.get().strip()
-        pub = self.ent_cat_pub.get().strip()
-        year_str = self.ent_cat_year.get().strip()
-        desc = self.ent_cat_desc.get().strip()
-        if not title:
-            messagebox.showwarning('Thiếu thông tin', 'Vui lòng nhập tên đầu sách.')
-            return
-        try:
-            year_val = int(year_str) if year_str else 2026
-        except ValueError:
-            messagebox.showwarning('Năm không hợp lệ', 'Năm xuất bản phải là số nguyên.')
-            return
-        if not self.conn:
-            return
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                'INSERT INTO book_titles (title, category_id, publisher, publish_year, description) VALUES (?, 1, ?, ?, ?)',
-                (title, pub, year_val, desc)
-            )
-            self.conn.commit()
-            self._load_mgr_books()
-            self._search_opac()
-            messagebox.showinfo('Thành công', f'Đã thêm đầu sách "{title}".')
-        except Exception as e:
-            messagebox.showerror('Lỗi thêm sách', f'Không thể thêm đầu sách:\n{e}')
-
-    def _update_catalog_book(self):
-        sel = self.tree_cat_mgr.selection()
-        if not sel:
-            messagebox.showwarning('Chưa chọn sách', 'Vui lòng chọn đầu sách cần cập nhật.')
-            return
-        vals = self.tree_cat_mgr.item(sel[0], 'values')
-        book_id = int(vals[0])
-        title = self.ent_cat_title.get().strip()
-        pub = self.ent_cat_pub.get().strip()
-        year_str = self.ent_cat_year.get().strip()
-        desc = self.ent_cat_desc.get().strip()
-        if not title:
-            messagebox.showwarning('Thiếu thông tin', 'Tên đầu sách không được để trống.')
-            return
-        try:
-            year_val = int(year_str) if year_str else 2026
-        except ValueError:
-            messagebox.showwarning('Năm không hợp lệ', 'Năm xuất bản phải là số nguyên.')
-            return
-        if not self.conn:
-            return
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                'UPDATE book_titles SET title = ?, publisher = ?, publish_year = ?, description = ? WHERE title_id = ?',
-                (title, pub, year_val, desc, book_id)
-            )
-            self.conn.commit()
-            self._load_mgr_books()
-            self._search_opac()
-            messagebox.showinfo('Thành công', f'Đã cập nhật đầu sách ID #{book_id}.')
-        except Exception as e:
-            messagebox.showerror('Lỗi cập nhật', f'Không thể cập nhật đầu sách:\n{e}')
-
-    def _delete_catalog_book(self):
-        sel = self.tree_cat_mgr.selection()
-        if not sel:
-            messagebox.showwarning('Chưa chọn sách', 'Vui lòng chọn đầu sách cần xóa.')
-            return
-        vals = self.tree_cat_mgr.item(sel[0], 'values')
-        book_id = int(vals[0])
-        if not messagebox.askyesno('Xác nhận xóa', f'Xóa đầu sách "{vals[1]}" (ID #{book_id})?'):
-            return
-        if not self.conn:
-            return
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute('DELETE FROM book_authors WHERE title_id = ?', (book_id,))
-            cursor.execute('DELETE FROM book_copies WHERE title_id = ?', (book_id,))
-            cursor.execute('DELETE FROM book_titles WHERE title_id = ?', (book_id,))
-            self.conn.commit()
-            self._clear_catalog_form()
-            self._load_mgr_books()
-            self._search_opac()
-            messagebox.showinfo('Thành công', f'Đã xóa đầu sách ID #{book_id}.')
-        except Exception as e:
-            messagebox.showerror('Lỗi xóa sách', f'Không thể xóa đầu sách:\n{e}')
+        cform = tk.LabelFrame(tab, text=" Copy ", bg="white", font=("Segoe UI", 10, "bold"), padx=10, pady=8)
+        cform.grid(row=2, column=1, rowspan=2, sticky="nsew", padx=10, pady=(10, 10))
+        self.copy_fields = {}
+        for i, (key, label) in enumerate([("barcode", "Barcode *"), ("floor", "Floor"), ("zone", "Zone"),
+                                          ("shelf", "Shelf")]):
+            tk.Label(cform, text=label, bg="white", font=("Segoe UI", 9)).grid(row=i, column=0, sticky="w", pady=2)
+            e = tk.Entry(cform, width=22)
+            e.grid(row=i, column=1, sticky="ew", pady=2)
+            self.copy_fields[key] = e
+        tk.Label(cform, text="Status", bg="white", font=("Segoe UI", 9)).grid(row=4, column=0, sticky="w")
+        self.cmb_copy_status = ttk.Combobox(cform, state="readonly", width=19,
+                                            values=["AVAILABLE", "DAMAGED", "LOST"])
+        self.cmb_copy_status.current(0)
+        self.cmb_copy_status.grid(row=4, column=1, sticky="ew", pady=2)
+        cb = tk.Frame(cform, bg="white")
+        cb.grid(row=5, column=0, columnspan=2, pady=(8, 0))
+        self._btn(cb, "＋ Add copy", self._add_copy).pack(side="left", padx=3)
+        self._btn(cb, "💾 Update", self._update_copy, ACCENT_BLUE).pack(side="left", padx=3)
 
     def _load_mgr_books(self):
-        if not self.conn:
+        if not self.catalog_service or self._role() not in ("LIBRARIAN", "ADMIN"):
             return
-        for item in self.tree_cat_mgr.get_children():
-            self.tree_cat_mgr.delete(item)
+        self._load_categories()
+        self.tree_cat_mgr.delete(*self.tree_cat_mgr.get_children())
         try:
-            cursor = self.conn.cursor()
-            cursor.execute('SELECT title_id, title, publisher, publish_year, description FROM book_titles')
-            for r in cursor.fetchall():
-                self.tree_cat_mgr.insert('', tk.END, values=(r[0], r[1], r[2], r[3], r[4]))
+            books, _ = self.catalog_service.browse_or_search(
+                keyword=self.ent_mgr_kw.get().strip() or None, page=1, page_size=500)
+        except Exception as exc:
+            self._error("Could not load the catalog", exc)
+            return
+        for b in books:
+            self.tree_cat_mgr.insert("", tk.END, iid=str(b.book_id), values=(
+                b.book_id, b.isbn, b.title, b.author_names or "", b.publication_year or "",
+                f"{b.available_copies}/{b.total_copies}"))
+        if self._selected_book_id and self.tree_cat_mgr.exists(str(self._selected_book_id)):
+            self.tree_cat_mgr.selection_set(str(self._selected_book_id))
+
+    def _on_mgr_book_select(self, _e=None):
+        sel = self.tree_cat_mgr.selection()
+        if not sel:
+            return
+        try:
+            book = self.catalog_service.get_book_details(int(sel[0]))
+        except Exception as exc:
+            self._error("Could not load the title", exc)
+            return
+        if not book:
+            return
+        self._selected_book_id = book.book_id
+        values = {"isbn": book.isbn, "title": book.title, "authors": book.author_names or "",
+                  "category": book.category_name or "", "publisher": book.publisher_name or "",
+                  "year": book.publication_year or "", "price": f"{float(book.cover_price):.0f}"}
+        for k, w in self.book_fields.items():
+            w.delete(0, tk.END)
+            w.insert(0, str(values[k]))
+        self.txt_summary.delete("1.0", tk.END)
+        self.txt_summary.insert("1.0", book.summary or "")
+        self._fill_copies(book.copies)
+
+    def _fill_copies(self, copies):
+        self._selected_copy_id = None
+        self.tree_copies.delete(*self.tree_copies.get_children())
+        for c in copies:
+            self.tree_copies.insert("", tk.END, iid=str(c.copy_id), values=(
+                c.copy_id, c.barcode, c.floor or "", c.zone or "", c.shelf or "", c.status))
+
+    def _reload_selected_book(self):
+        if self._selected_book_id:
+            book = self.catalog_service.get_book_details(self._selected_book_id)
+            self._fill_copies(book.copies if book else [])
+        self._load_mgr_books()
+
+    def _clear_book_form(self):
+        self._selected_book_id = None
+        for w in self.book_fields.values():
+            w.delete(0, tk.END)
+        self.txt_summary.delete("1.0", tk.END)
+        self.tree_cat_mgr.selection_remove(*self.tree_cat_mgr.selection())
+        self._fill_copies([])
+        self.book_fields["isbn"].focus_set()
+
+    def _save_book(self):
+        f = {k: w.get().strip() for k, w in self.book_fields.items()}
+        try:
+            price = Decimal(f["price"].replace(",", "")) if f["price"] else Decimal("0")
         except Exception:
-            pass
+            self._error("Invalid data", ValueError("Cover price must be a number."))
+            return
+        try:
+            kwargs = dict(actor=self.current_user, isbn=f["isbn"], title=f["title"], author_names_csv=f["authors"],
+                          category_name=f["category"], publisher_name=f["publisher"],
+                          publication_year=_parse_year(f["year"]), cover_price=price,
+                          summary=self.txt_summary.get("1.0", tk.END).strip())
+            if self._selected_book_id:
+                self.catalog_service.update_book_title(book_id=self._selected_book_id, **kwargs)
+                messagebox.showinfo("Saved", "The title has been updated.")
+            else:
+                book = self.catalog_service.add_book_title(**kwargs)
+                self._selected_book_id = book.book_id
+                messagebox.showinfo("Added", f"Title #{book.book_id} added. Now add its physical copies below.")
+            self._reload_selected_book()
+        except Exception as exc:
+            self._error("Saving the title failed", exc)
 
+    def _soft_delete_book(self):
+        if not self._selected_book_id:
+            messagebox.showwarning("Soft delete", "Select a title first.")
+            return
+        if not messagebox.askyesno("Soft delete", "Hide this title from the catalog? Its loan history is kept."):
+            return
+        try:
+            self.catalog_service.soft_delete_book_title(self.current_user, self._selected_book_id)
+            self._clear_book_form()
+            self._load_mgr_books()
+        except Exception as exc:
+            self._error("Cannot delete", exc)
+
+    def _on_copy_select(self, _e=None):
+        sel = self.tree_copies.selection()
+        if not sel:
+            return
+        cid, barcode, floor, zone, shelf, status = self.tree_copies.item(sel[0])["values"]
+        self._selected_copy_id = int(cid)
+        for key, val in (("barcode", barcode), ("floor", floor), ("zone", zone), ("shelf", shelf)):
+            self.copy_fields[key].delete(0, tk.END)
+            self.copy_fields[key].insert(0, str(val))
+        self.cmb_copy_status.set(status)
+
+    def _add_copy(self):
+        if not self._selected_book_id:
+            messagebox.showwarning("Add copy", "Select or save a title first.")
+            return
+        f = {k: w.get().strip() for k, w in self.copy_fields.items()}
+        try:
+            self.catalog_service.add_physical_copy(self.current_user, self._selected_book_id, f["barcode"],
+                                                   zone=f["zone"], shelf=f["shelf"], floor=f["floor"])
+            self.copy_fields["barcode"].delete(0, tk.END)
+            self._reload_selected_book()
+        except Exception as exc:
+            self._error("Adding the copy failed", exc)
+
+    def _update_copy(self):
+        if not self._selected_copy_id:
+            messagebox.showwarning("Update copy", "Select a copy in the table.")
+            return
+        f = {k: w.get().strip() for k, w in self.copy_fields.items()}
+        try:
+            self.catalog_service.update_physical_copy(self.current_user, self._selected_copy_id, f["zone"],
+                                                      f["shelf"], f["floor"], self.cmb_copy_status.get())
+            self._reload_selected_book()
+        except Exception as exc:
+            self._error("Updating the copy failed", exc)
+
+    # ==================================================================
+    # TAB 3: USER MANAGEMENT (UC-12)
+    # ==================================================================
     def _build_user_manager_tab(self):
-        tk.Label(self.tab_user_mgr, text='Member & Role Administration (UC-12)', font=('Segoe UI', 12, 'bold'), bg=self.BG_MAIN).pack(anchor='w', padx=16, pady=12)
+        tab = self.tab_user_mgr
+        tab.columnconfigure(0, weight=3)
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(1, weight=1)
 
-        bar = tk.Frame(self.tab_user_mgr, bg='white', padx=12, pady=10, bd=1, relief='groove')
-        bar.pack(fill='x', padx=16, pady=(0, 8))
+        bar = tk.Frame(tab, bg=BG_MAIN)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 4))
+        tk.Label(bar, text="Role:", bg=BG_MAIN, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.cmb_user_role = ttk.Combobox(bar, state="readonly", width=11,
+                                          values=["ALL", "MEMBER", "LIBRARIAN", "ADMIN"])
+        self.cmb_user_role.current(0)
+        self.cmb_user_role.pack(side="left", padx=4)
+        tk.Label(bar, text="Status:", bg=BG_MAIN, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(8, 0))
+        self.cmb_user_status = ttk.Combobox(bar, state="readonly", width=9,
+                                            values=["ALL", "ACTIVE", "LOCKED", "EXPIRED"])
+        self.cmb_user_status.current(0)
+        self.cmb_user_status.pack(side="left", padx=4)
+        tk.Label(bar, text="Search:", bg=BG_MAIN, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(8, 0))
+        self.ent_user_kw = tk.Entry(bar, width=22)
+        self.ent_user_kw.pack(side="left", padx=4)
+        self.ent_user_kw.bind("<Return>", lambda e: self._load_users(reset_page=True))
+        self._btn(bar, "Filter", lambda: self._load_users(reset_page=True)).pack(side="left", padx=4)
+        self._btn(bar, "＋ Create account", self._open_create_user, ACCENT_BLUE).pack(side="right")
 
-        tk.Label(bar, text='Role mới:', font=('Segoe UI', 9, 'bold'), bg='white').pack(side='left', padx=(0, 4))
-        self.cmb_member_role = ttk.Combobox(bar, values=['MEMBER', 'LIBRARIAN', 'ADMIN'], state='readonly', width=14)
-        self.cmb_member_role.pack(side='left', padx=(0, 8))
-        self.cmb_member_role.set('MEMBER')
+        cols = [("id", "ID", 45, "center"), ("card", "Card no.", 130, "center"), ("name", "Full name", 160, "w"),
+                ("email", "E-mail", 170, "w"), ("role", "Role", 90, "center"), ("status", "Status", 80, "center"),
+                ("expiry", "Card expiry", 95, "center")]
+        box, self.tree_users = self._tree(tab, cols, height=16)
+        box.grid(row=1, column=0, sticky="nsew", padx=10)
+        self.tree_users.bind("<<TreeviewSelect>>", self._on_user_select)
+        self.tree_users.tag_configure("locked", foreground=ACCENT_RED)
 
-        tk.Button(
-            bar, text='🔄 Đổi vai trò', bg=self.ACCENT_BLUE, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._change_selected_user_role
-        ).pack(side='left', padx=(0, 8))
+        pager = tk.Frame(tab, bg=BG_MAIN)
+        pager.grid(row=2, column=0, sticky="ew", padx=10, pady=6)
+        self.lbl_user_page = tk.Label(pager, text="", bg=BG_MAIN, fg=MUTED, font=("Segoe UI", 9))
+        self.lbl_user_page.pack(side="left")
+        self._btn(pager, "Next ▶", lambda: self._change_user_page(1), "#6b7280").pack(side="right", padx=4)
+        self._btn(pager, "◀ Previous", lambda: self._change_user_page(-1), "#6b7280").pack(side="right", padx=4)
 
-        tk.Button(
-            bar, text='🔒 Khóa / Mở khóa thẻ', bg=self.ACCENT_RED, fg='white',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._toggle_selected_user_status
-        ).pack(side='left', padx=(0, 8))
+        form = tk.LabelFrame(tab, text=" Role & status ", bg="white", font=("Segoe UI", 10, "bold"),
+                             padx=10, pady=8)
+        form.grid(row=1, column=1, sticky="new", padx=10)
+        self.lbl_user_selected = tk.Label(form, text="No user selected", bg="white", fg=MUTED,
+                                          font=("Segoe UI", 9, "italic"), wraplength=220, justify="left")
+        self.lbl_user_selected.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        tk.Label(form, text="Role", bg="white").grid(row=1, column=0, sticky="w")
+        self.cmb_edit_role = ttk.Combobox(form, state="readonly", width=14, values=["MEMBER", "LIBRARIAN", "ADMIN"])
+        self.cmb_edit_role.grid(row=1, column=1, pady=2)
+        tk.Label(form, text="Status", bg="white").grid(row=2, column=0, sticky="w")
+        self.cmb_edit_status = ttk.Combobox(form, state="readonly", width=14, values=["ACTIVE", "LOCKED", "EXPIRED"])
+        self.cmb_edit_status.grid(row=2, column=1, pady=2)
+        tk.Label(form, text="Card expiry\n(dd/mm/yyyy)", bg="white", justify="left").grid(row=3, column=0, sticky="w")
+        self.ent_edit_expiry = tk.Entry(form, width=16)
+        self.ent_edit_expiry.grid(row=3, column=1, pady=2)
+        self._btn(form, "+1 year", self._extend_expiry_one_year, "#6b7280").grid(row=4, column=1, sticky="e", pady=2)
+        self._btn(form, "💾 Save changes", self._save_user_access).grid(row=5, column=0, columnspan=2, pady=(8, 0))
 
-        tk.Button(
-            bar, text='♻️ Làm mới', bg='#e5e7eb', fg='#111827',
-            font=('Segoe UI', 9, 'bold'), bd=0, padx=10, pady=4, cursor='hand2', command=self._load_users_grid
-        ).pack(side='left')
+    def _change_user_page(self, delta):
+        pages = max(1, -(-self._user_total // PAGE_SIZE))
+        new_page = min(max(1, self._user_page + delta), pages)
+        if new_page != self._user_page:
+            self._user_page = new_page
+            self._load_users()
 
-        cols = ('id', 'card', 'name', 'email', 'role', 'status')
-        self.tree_users = ttk.Treeview(self.tab_user_mgr, columns=cols, show='headings', height=14)
-        for col, text, w in [('id', 'ID', 50), ('card', 'Card Number', 150), ('name', 'Full Name', 200), ('email', 'Email', 250), ('role', 'Role', 100), ('status', 'Status', 100)]:
-            self.tree_users.heading(col, text=text)
-            self.tree_users.column(col, width=w)
-        self.tree_users.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+    def _load_users(self, reset_page: bool = False):
+        if not self.user_service or self._role() != "ADMIN":
+            return
+        if reset_page:
+            self._user_page = 1
+        self.tree_users.delete(*self.tree_users.get_children())
+        try:
+            users, total = self.user_service.list_users(
+                self.current_user, role_filter=self.cmb_user_role.get(), status_filter=self.cmb_user_status.get(),
+                keyword=self.ent_user_kw.get().strip(), page=self._user_page, page_size=PAGE_SIZE)
+        except Exception as exc:
+            self._error("Could not load users", exc)
+            return
+        self._user_total = total
+        for u in users:
+            self.tree_users.insert("", tk.END, iid=str(u.user_id), tags=("locked",) if u.status != "ACTIVE" else (),
+                                   values=(u.user_id, u.card_number, u.full_name, u.email, u.role, u.status,
+                                           _fmt_date(u.membership_expiry_date)))
+        pages = max(1, -(-total // PAGE_SIZE))
+        self.lbl_user_page.config(text=f"{total} user(s) · Page {self._user_page}/{pages}")
 
-    def _get_selected_user_row(self):
+    def _on_user_select(self, _e=None):
         sel = self.tree_users.selection()
         if not sel:
-            messagebox.showwarning('Chưa chọn thành viên', 'Vui lòng chọn một dòng trong danh sách thành viên.')
-            return None
-        return self.tree_users.item(sel[0], 'values')
-
-    def _change_selected_user_role(self):
-        vals = self._get_selected_user_row()
-        if not vals:
             return
-        target_id = int(vals[0])
-        new_role = self.cmb_member_role.get().strip()
-        if not self.conn:
+        uid, card, name, email, role, status, expiry = self.tree_users.item(sel[0])["values"]
+        self._selected_user_id = int(uid)
+        self.lbl_user_selected.config(text=f"{name}\n{card} · {email}", fg=PRIMARY)
+        self.cmb_edit_role.set(role)
+        self.cmb_edit_status.set(status)
+        self.ent_edit_expiry.delete(0, tk.END)
+        self.ent_edit_expiry.insert(0, expiry)
+
+    def _extend_expiry_one_year(self):
+        try:
+            base = _parse_date(self.ent_edit_expiry.get()) or date.today()
+        except ValueError:
+            base = date.today()
+        base = max(base, date.today())
+        try:
+            new = base.replace(year=base.year + 1)
+        except ValueError:  # 29/02
+            new = base + timedelta(days=365)
+        self.ent_edit_expiry.delete(0, tk.END)
+        self.ent_edit_expiry.insert(0, new.strftime("%d/%m/%Y"))
+
+    def _save_user_access(self):
+        if not self._selected_user_id:
+            messagebox.showwarning("Role & status", "Select a user first.")
             return
         try:
-            cursor = self.conn.cursor()
-            cursor.execute('UPDATE users SET role = ? WHERE user_id = ?', (new_role, target_id))
-            self.conn.commit()
-            self._load_users_grid()
-            if getattr(self.current_user, 'user_id', None) == target_id:
-                self._refresh_account_profile()
-            messagebox.showinfo('Thành công', f'Đã cập nhật vai trò của ID #{target_id} thành {new_role}.')
-        except Exception as e:
-            messagebox.showerror('Lỗi cập nhật vai trò', f'Không thể đổi vai trò:\n{e}')
+            self.user_service.update_user_access(
+                self.current_user, self._selected_user_id, self.cmb_edit_role.get(), self.cmb_edit_status.get(),
+                _parse_date(self.ent_edit_expiry.get()))
+            messagebox.showinfo("Saved", "The account has been updated.")
+            self._load_users()
+            if self.tree_users.exists(str(self._selected_user_id)):
+                self.tree_users.selection_set(str(self._selected_user_id))
+        except Exception as exc:
+            self._error("Update failed", exc)
 
-    def _toggle_selected_user_status(self):
-        vals = self._get_selected_user_row()
-        if not vals:
-            return
-        target_id = int(vals[0])
-        current_status = str(vals[5]).upper()
-        new_status = 'LOCKED' if current_status == 'ACTIVE' else 'ACTIVE'
-        if not self.conn:
-            return
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute('UPDATE users SET status = ? WHERE user_id = ?', (new_status, target_id))
-            self.conn.commit()
-            self._load_users_grid()
-            if getattr(self.current_user, 'user_id', None) == target_id:
-                self._refresh_account_profile()
-            messagebox.showinfo('Thành công', f'Đã chuyển trạng thái ID #{target_id} sang {new_status}.')
-        except Exception as e:
-            messagebox.showerror('Lỗi cập nhật trạng thái', f'Không thể đổi trạng thái:\n{e}')
+    def _open_create_user(self):
+        win = tk.Toplevel(self)
+        win.title("Create account")
+        win.configure(bg="white", padx=16, pady=12)
+        win.transient(self.winfo_toplevel())
+        fields = {}
+        specs = [("full_name", "Full name *"), ("email", "E-mail *"), ("password", "Password * (≥ 6 chars)"),
+                 ("identity_number", "ID / Student no. *"), ("phone", "Phone"), ("address", "Address")]
+        for i, (key, label) in enumerate(specs):
+            tk.Label(win, text=label, bg="white").grid(row=i, column=0, sticky="w", pady=3)
+            e = tk.Entry(win, width=32, show="•" if key == "password" else "")
+            e.grid(row=i, column=1, pady=3)
+            fields[key] = e
+        tk.Label(win, text="Role", bg="white").grid(row=len(specs), column=0, sticky="w")
+        cmb = ttk.Combobox(win, state="readonly", width=29, values=["MEMBER", "LIBRARIAN", "ADMIN"])
+        cmb.current(0)
+        cmb.grid(row=len(specs), column=1, pady=3)
 
-    def _load_users_grid(self):
-        if not self.conn:
-            return
-        for item in self.tree_users.get_children():
-            self.tree_users.delete(item)
-        try:
-            cursor = self.conn.cursor()
-            cursor.execute('SELECT user_id, card_number, full_name, email, role, status FROM users')
-            for r in cursor.fetchall():
-                self.tree_users.insert('', tk.END, values=(r[0], r[1], r[2], r[3], r[4], r[5]))
-        except Exception:
-            pass
+        def submit():
+            try:
+                u = self.user_service.create_staff_or_member(
+                    self.current_user, role=cmb.get(), **{k: e.get() for k, e in fields.items()})
+                messagebox.showinfo("Account created", f"{u.role} account created\nCard number: {u.card_number}", parent=win)
+                win.destroy()
+                self._load_users(reset_page=True)
+            except Exception as exc:
+                messagebox.showerror("Account creation failed", str(exc), parent=win)
+
+        self._btn(win, "Create account", submit).grid(row=len(specs) + 1, column=0, columnspan=2, pady=(10, 0))

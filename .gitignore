@@ -1,18 +1,26 @@
-cat <<EOT >> .gitignore
 # Python
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 venv/
 env/
 .env
 
-# VS Code / PyCharm IDE
+# Local configuration (contains passwords) — copy config.example.ini to config.ini
+config.ini
+
+# Generated reports / receipts
+reports/
+*.xlsx
+*.pdf
+!docs/*.pdf
+
+# IDEs
 .vscode/
 .idea/
+.vs/
 
 # OS generated files
 .DS_Store
 Thumbs.db
-EOT
-.vs/

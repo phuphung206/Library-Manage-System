@@ -33,7 +33,7 @@ class UserRepository:
         return Member(**kwargs)
 
     def find_by_email_or_card(self, identifier: str) -> Optional[User]:
-        """Tìm user theo Email hoặc Card Number phục vụ Đăng nhập (UC-04)."""
+        """Find a user by e-mail or card number for login (UC-04)."""
         sql = """
             SELECT user_id, card_number, full_name, email, password_hash,
                    phone, identity_number, address, role, status,
@@ -68,14 +68,14 @@ class UserRepository:
         return self._row_to_user(cursor.fetchone())
 
     def exists_email_or_identity(self, email: str, identity_number: str) -> bool:
-        """Kiểm tra trùng Email hoặc CCCD/MSSV khi đăng ký (UC-05)."""
+        """Check for duplicate e-mail or identity number on registration (UC-05)."""
         sql = "SELECT 1 FROM users WHERE email = ? OR identity_number = ?"
         cursor = self._get_conn().cursor()
         cursor.execute(sql, (email.strip(), identity_number.strip()))
         return cursor.fetchone() is not None
 
     def create_user(self, user: User) -> int:
-        """Thêm mới tài khoản vào bảng users, trả về user_id vừa tạo."""
+        """Insert a new account into users and return the new user_id."""
         sql = """
             INSERT INTO users (
                 card_number, full_name, email, password_hash, phone,
@@ -107,7 +107,7 @@ class UserRepository:
             raise
 
     def update_profile(self, user_id: int, full_name: str, phone: str, address: str) -> bool:
-        """Độc giả cập nhật hồ sơ cá nhân (UC-06)."""
+        """Member updates their profile (UC-06)."""
         sql = """
             UPDATE users
             SET full_name = ?, phone = ?, address = ?
@@ -124,7 +124,7 @@ class UserRepository:
             raise
 
     def update_password(self, user_id: int, new_password_hash: str) -> bool:
-        """Đổi mật khẩu hoặc cập nhật mật khẩu tạm (UC-06, UC-07)."""
+        """Change the password or set a temporary password (UC-06, UC-07)."""
         sql = "UPDATE users SET password_hash = ? WHERE user_id = ?"
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -144,7 +144,7 @@ class UserRepository:
         page: int = 1,
         page_size: int = 30
     ) -> Tuple[List[User], int]:
-        """Lấy danh sách user phân trang và lọc theo Role/Status cho Admin (UC-12)."""
+        """Paginated user list filtered by role/status for admins (UC-12)."""
         conditions = ["1=1"]
         params = []
 
@@ -162,11 +162,11 @@ class UserRepository:
         where_clause = " AND ".join(conditions)
         cursor = self._get_conn().cursor()
 
-        # Đếm tổng bản ghi
+        # Total row count
         cursor.execute(f"SELECT COUNT(*) FROM users WHERE {where_clause}", params)
         total = cursor.fetchone()[0]
 
-        # Truy vấn phân trang SQL Server (OFFSET ... FETCH NEXT)
+        # SQL Server paging (OFFSET ... FETCH NEXT)
         offset = (max(1, page) - 1) * page_size
         sql = f"""
             SELECT user_id, card_number, full_name, email, password_hash,
@@ -188,7 +188,7 @@ class UserRepository:
         status: str,
         expiry_date: Optional[date]
     ) -> bool:
-        """Admin cập nhật quyền, khóa/mở khóa tài khoản và gia hạn thẻ (UC-12)."""
+        """Admin changes role, locks/unlocks the account and extends the card (UC-12)."""
         sql = """
             UPDATE users
             SET role = ?, status = ?, membership_expiry_date = ?

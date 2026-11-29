@@ -44,7 +44,7 @@ class BookRepository:
             status=row.status,
         )
 
-    # --- Danh mục phụ trợ (Categories, Publishers, Authors) ---
+    # --- Lookup tables (categories, publishers, authors) ---
     def get_all_categories(self) -> List[Tuple[int, str]]:
         cursor = self._get_conn().cursor()
         cursor.execute("SELECT category_id, category_name FROM categories ORDER BY category_name")
@@ -95,7 +95,7 @@ class BookRepository:
         conn.commit()
         return new_id
 
-    # --- UC-01 & UC-02: Tra cứu / Lọc OPAC ---
+    # --- UC-01 & UC-02: OPAC browse / search ---
     def search_and_browse_books(
         self,
         keyword: Optional[str] = None,
@@ -134,11 +134,11 @@ class BookRepository:
             "year": f"bt.publication_year {direction}",
             "popularity": f"borrow_count {direction}",
         }
-        order_clause = order_map.get(sort_by, "bt.title ASC")
+        order_clause = order_map.get(sort_by, "bt.title ASC") + ", bt.book_id ASC"  # stable paging
 
         cursor = self._get_conn().cursor()
         count_sql = f"""
-            SELECT COUNT(DISTINCT bt.book_id)
+            SELECT COUNT(*)
             FROM book_titles bt
             LEFT JOIN categories c ON bt.category_id = c.category_id
             WHERE {where_clause}
@@ -152,7 +152,13 @@ class BookRepository:
                 bt.book_id, bt.isbn, bt.title, bt.category_id, bt.publisher_id,
                 bt.publication_year, bt.summary, bt.cover_price, bt.is_deleted,
                 c.category_name, p.publisher_name,
-                STRING_AGG(a.author_name, ', ') AS author_names,
+                STUFF((
+                    SELECT N', ' + a2.author_name
+                    FROM book_authors ba2 JOIN authors a2 ON ba2.author_id = a2.author_id
+                    WHERE ba2.book_id = bt.book_id
+                    ORDER BY a2.author_name
+                    FOR XML PATH(''), TYPE
+                ).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS author_names,
                 (SELECT COUNT(*) FROM book_copies bc WHERE bc.book_id = bt.book_id AND bc.status = 'AVAILABLE') AS available_copies,
                 (SELECT COUNT(*) FROM book_copies bc WHERE bc.book_id = bt.book_id) AS total_copies,
                 (SELECT COUNT(*) FROM loan_transactions lt
@@ -161,12 +167,7 @@ class BookRepository:
             FROM book_titles bt
             LEFT JOIN categories c ON bt.category_id = c.category_id
             LEFT JOIN publishers p ON bt.publisher_id = p.publisher_id
-            LEFT JOIN book_authors ba ON bt.book_id = ba.book_id
-            LEFT JOIN authors a ON ba.author_id = a.author_id
             WHERE {where_clause}
-            GROUP BY bt.book_id, bt.isbn, bt.title, bt.category_id, bt.publisher_id,
-                     bt.publication_year, bt.summary, bt.cover_price, bt.is_deleted,
-                     c.category_name, p.publisher_name
             ORDER BY {order_clause}
             OFFSET ? ROWS FETCH NEXT ? ROWS ONLY
         """
@@ -180,18 +181,19 @@ class BookRepository:
                 bt.book_id, bt.isbn, bt.title, bt.category_id, bt.publisher_id,
                 bt.publication_year, bt.summary, bt.cover_price, bt.is_deleted,
                 c.category_name, p.publisher_name,
-                STRING_AGG(a.author_name, ', ') AS author_names,
+                STUFF((
+                    SELECT N', ' + a2.author_name
+                    FROM book_authors ba2 JOIN authors a2 ON ba2.author_id = a2.author_id
+                    WHERE ba2.book_id = bt.book_id
+                    ORDER BY a2.author_name
+                    FOR XML PATH(''), TYPE
+                ).value('.', 'NVARCHAR(MAX)'), 1, 2, '') AS author_names,
                 (SELECT COUNT(*) FROM book_copies bc WHERE bc.book_id = bt.book_id AND bc.status = 'AVAILABLE') AS available_copies,
                 (SELECT COUNT(*) FROM book_copies bc WHERE bc.book_id = bt.book_id) AS total_copies
             FROM book_titles bt
             LEFT JOIN categories c ON bt.category_id = c.category_id
             LEFT JOIN publishers p ON bt.publisher_id = p.publisher_id
-            LEFT JOIN book_authors ba ON bt.book_id = ba.book_id
-            LEFT JOIN authors a ON ba.author_id = a.author_id
             WHERE bt.book_id = ?
-            GROUP BY bt.book_id, bt.isbn, bt.title, bt.category_id, bt.publisher_id,
-                     bt.publication_year, bt.summary, bt.cover_price, bt.is_deleted,
-                     c.category_name, p.publisher_name
         """
         cursor = self._get_conn().cursor()
         cursor.execute(sql, (book_id,))
@@ -200,13 +202,19 @@ class BookRepository:
             book.copies = self.get_copies_by_book(book_id)
         return book
 
+    def get_copy(self, copy_id: int) -> Optional[BookCopy]:
+        sql = "SELECT copy_id, book_id, barcode, zone, shelf, floor, status FROM book_copies WHERE copy_id = ?"
+        cursor = self._get_conn().cursor()
+        cursor.execute(sql, (copy_id,))
+        return self._row_to_book_copy(cursor.fetchone())
+
     def get_copies_by_book(self, book_id: int) -> List[BookCopy]:
         sql = "SELECT copy_id, book_id, barcode, zone, shelf, floor, status FROM book_copies WHERE book_id = ? ORDER BY copy_id"
         cursor = self._get_conn().cursor()
         cursor.execute(sql, (book_id,))
         return [self._row_to_book_copy(r) for r in cursor.fetchall()]
 
-    # --- UC-03: Quản lý Đầu sách & Bản sao vật lý ---
+    # --- UC-03: Book titles & physical copies ---
     def exists_isbn(self, isbn: str, exclude_book_id: Optional[int] = None) -> bool:
         cursor = self._get_conn().cursor()
         if exclude_book_id:

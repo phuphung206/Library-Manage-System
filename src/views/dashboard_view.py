@@ -4,13 +4,14 @@ from ttkbootstrap.constants import *
 from datetime import datetime
 
 class DashboardView(tk.Frame):
-    def __init__(self, parent, bg_color, nav_callback=None, db_conn=None):
+    def __init__(self, parent, bg_color, nav_callback=None, circ_service=None, current_user_provider=None):
         super().__init__(parent, bg=bg_color)
         self.bg_color = bg_color
         self.nav_callback = nav_callback
-        self.conn = db_conn  # Nhận kết nối CSDL
+        self.circ_service = circ_service  # figures come from CirculationService
+        self._user = current_user_provider
         
-        # Biến tk.StringVar để tự động cập nhật số liệu KPI khi dữ liệu đổi
+        # tk.StringVar so the KPI cards update automatically
         self.kpi_vars = {
             "checked_out": tk.StringVar(value="0"),
             "due_today": tk.StringVar(value="0"),
@@ -25,7 +26,7 @@ class DashboardView(tk.Frame):
         self.setup_kpi_cards()
         self.setup_content_lists()
         
-        # Chạy hàm truy vấn dữ liệu thực tế
+        # load live data
         self.refresh_data()
 
     def setup_header(self):
@@ -36,7 +37,12 @@ class DashboardView(tk.Frame):
         left_header.pack(side=tk.LEFT)
         
         tk.Label(left_header, text="Overview", font=("Segoe UI", 12), fg="#6b7280", bg=self.bg_color).pack(anchor="w")
-        tk.Label(left_header, text="Good morning, Phú.", font=("Segoe UI", 28, "bold"), fg="#111827", bg=self.bg_color).pack(anchor="w", pady=(5, 0))
+        user = self._user() if self._user else None
+        hour = datetime.now().hour
+        greet = "Good morning" if hour < 12 else ("Good afternoon" if hour < 18 else "Good evening")
+        first_name = user.full_name if user and user.full_name else ""
+        tk.Label(left_header, text=f"{greet}, {first_name}." if first_name else f"{greet}.",
+                 font=("Segoe UI", 28, "bold"), fg="#111827", bg=self.bg_color).pack(anchor="w", pady=(5, 0))
         tk.Label(left_header, text="Here's what's happening across the library today.", font=("Segoe UI", 11), fg="#6b7280", bg=self.bg_color).pack(anchor="w")
         
         right_header = tk.Frame(header_frame, bg=self.bg_color)
@@ -86,7 +92,7 @@ class DashboardView(tk.Frame):
             tk.Label(top_frame, text=kpi["title"], font=("Segoe UI", 10), bg=kpi["bg"], fg=kpi["fg"]).pack(side=tk.LEFT)
             tk.Label(top_frame, text=kpi["icon"], font=("Segoe UI", 14), bg=kpi["bg"], fg=kpi["fg"]).pack(side=tk.RIGHT)
             
-            # Gắn biến textvariable thay vì text tĩnh
+            # bind textvariable instead of static text
             tk.Label(card, textvariable=kpi["var"], font=("Segoe UI", 32, "bold"), bg=kpi["bg"], fg=kpi["fg"]).pack(anchor="w", pady=(10, 5))
             tk.Label(card, text=kpi["sub"], font=("Segoe UI", 9), bg=kpi["bg"], fg=kpi["sub_fg"]).pack(anchor="w")
 
@@ -97,7 +103,7 @@ class DashboardView(tk.Frame):
         list_frame.columnconfigure(0, weight=6, uniform="list")
         list_frame.columnconfigure(1, weight=4, uniform="list")
         
-        # --- CỘT TRÁI: ATTENTION NEEDED ---
+        # --- LEFT COLUMN: ATTENTION NEEDED ---
         left_col = tk.Frame(list_frame, bg=self.bg_color)
         left_col.grid(row=0, column=0, sticky="nsew", padx=(10, 20))
         
@@ -107,7 +113,7 @@ class DashboardView(tk.Frame):
         self.bg_white_left = tk.Frame(left_col, bg="white", highlightbackground="#e5e7eb", highlightthickness=1)
         self.bg_white_left.pack(fill=X)
         
-        # --- CỘT PHẢI: LIVE UPDATES ---
+        # --- RIGHT COLUMN: LIVE UPDATES ---
         right_col = tk.Frame(list_frame, bg=self.bg_color)
         right_col.grid(row=0, column=1, sticky="nsew", padx=(10, 10))
         
@@ -118,97 +124,60 @@ class DashboardView(tk.Frame):
         self.bg_white_right.pack(fill=BOTH, expand=True)
 
     def refresh_data(self):
-        if not self.conn:
+        if not self.circ_service:
             return
-            
         try:
-            cursor = self.conn.cursor()
-            
-            # 1. CẬP NHẬT CÁC THẺ KPI
-            # Sách đang được mượn
-            cursor.execute("SELECT COUNT(*) FROM BORROW_SLIP WHERE Status = 'BORROWED' AND ActualReturnDate IS NULL")
-            self.kpi_vars["checked_out"].set(str(cursor.fetchone()[0] or 0))
-            
-            # Sách quá hạn hoặc tới hạn hôm nay
-            cursor.execute("SELECT COUNT(*) FROM BORROW_SLIP WHERE (Status = 'OVERDUE' OR DueDate <= GETDATE()) AND ActualReturnDate IS NULL")
-            self.kpi_vars["due_today"].set(str(cursor.fetchone()[0] or 0))
-            
-            # Hàng đợi đặt trước
-            cursor.execute("SELECT COUNT(*) FROM RESERVATION WHERE Status IN ('WAITING', 'READY')")
-            self.kpi_vars["reservations"].set(str(cursor.fetchone()[0] or 0))
-            
-            # Thành viên (thử query nếu có bảng users)
-            try:
-                cursor.execute("SELECT COUNT(*) FROM users WHERE status = 'ACTIVE'")
-                self.kpi_vars["members"].set(str(cursor.fetchone()[0] or 0))
-            except:
-                pass
-            
-            # 2. CẬP NHẬT DANH SÁCH BÊN TRÁI (Loans due soon)
+            stats = self.circ_service.get_dashboard_stats() or {}
+            self.kpi_vars["checked_out"].set(str(stats.get("checked_out", 0)))
+            self.kpi_vars["due_today"].set(str(stats.get("due_or_overdue", 0)))
+            self.kpi_vars["members"].set(str(stats.get("active_members", 0)))
+            self.kpi_vars["reservations"].set(str(stats.get("reservations", 0)))
+
+            # --- Left: loans due soon / overdue ---
             for widget in self.bg_white_left.winfo_children():
                 widget.destroy()
-                
-            cursor.execute('''
-                SELECT TOP 3 BorrowSlipID, ReaderID, DueDate, Status 
-                FROM BORROW_SLIP 
-                WHERE ActualReturnDate IS NULL 
-                ORDER BY DueDate ASC
-            ''')
-            loans = cursor.fetchall()
-            
+            loans = self.circ_service.list_active_loans(limit=4)
             if not loans:
-                tk.Label(self.bg_white_left, text="No upcoming due loans.", font=("Segoe UI", 10), bg="white", fg="#6b7280", pady=20).pack()
-            else:
-                for i, r in enumerate(loans):
-                    slip_id, reader_id, due, status = r
-                    due_str = due.strftime("%b %d") if hasattr(due, 'strftime') else str(due)
-                    color = "#ef4444" if status == "OVERDUE" else "#f59e0b"
-                    
-                    row = tk.Frame(self.bg_white_left, bg="white", pady=15, padx=20)
-                    row.pack(fill=X)
-                    
-                    tk.Label(row, text="📘", font=("Segoe UI", 16), bg="white").pack(side=tk.LEFT, padx=(0, 15))
-                    
-                    info = tk.Frame(row, bg="white")
-                    info.pack(side=tk.LEFT)
-                    tk.Label(info, text=f"Borrow Slip #{slip_id}", font=("Segoe UI", 11, "bold"), bg="white", fg="#111827").pack(anchor="w")
-                    tk.Label(info, text=f"Reader ID: {reader_id}", font=("Segoe UI", 9), bg="white", fg="#6b7280").pack(anchor="w")
-                    
-                    badge = tk.Frame(row, bg=color, padx=10, pady=2)
-                    badge.pack(side=tk.RIGHT, padx=15)
-                    tk.Label(badge, text=f"{due_str} ({status})", font=("Segoe UI", 9, "bold"), bg=color, fg="white").pack()
+                tk.Label(self.bg_white_left, text="No upcoming due loans.", font=("Segoe UI", 10),
+                         bg="white", fg="#6b7280", pady=20).pack()
+            for i, r in enumerate(loans):
+                due_str = r["due_date"].strftime("%d/%m") if hasattr(r["due_date"], "strftime") else str(r["due_date"])
+                color = "#ef4444" if r["status"] == "OVERDUE" else "#f59e0b"
+                row = tk.Frame(self.bg_white_left, bg="white", pady=15, padx=20)
+                row.pack(fill=X)
+                tk.Label(row, text="📘", font=("Segoe UI", 16), bg="white").pack(side=tk.LEFT, padx=(0, 15))
+                info = tk.Frame(row, bg="white")
+                info.pack(side=tk.LEFT)
+                tk.Label(info, text=r["title"], font=("Segoe UI", 11, "bold"), bg="white", fg="#111827").pack(anchor="w")
+                tk.Label(info, text=f"{r['full_name']} · {r['card_number']} · Loan #{r['loan_id']}",
+                         font=("Segoe UI", 9), bg="white", fg="#6b7280").pack(anchor="w")
+                badge = tk.Frame(row, bg=color, padx=10, pady=2)
+                badge.pack(side=tk.RIGHT, padx=15)
+                tk.Label(badge, text=f"{due_str} ({r['status']})", font=("Segoe UI", 9, "bold"),
+                         bg=color, fg="white").pack()
+                if i < len(loans) - 1:
+                    tk.Frame(self.bg_white_left, bg="#f3f4f6", height=1).pack(fill=X, padx=20)
 
-                    if i < len(loans) - 1:
-                        tk.Frame(self.bg_white_left, bg="#f3f4f6", height=1).pack(fill=X, padx=20)
-                        
-            # 3. CẬP NHẬT DANH SÁCH BÊN PHẢI (Recent activity)
+            # --- Right: recent activity ---
             for widget in self.bg_white_right.winfo_children():
                 widget.destroy()
-                
-            cursor.execute('''
-                SELECT TOP 4 BorrowSlipID, ReaderID, BorrowDate, Status 
-                FROM BORROW_SLIP 
-                ORDER BY BorrowDate DESC
-            ''')
-            activities = cursor.fetchall()
-            
+            activities = self.circ_service.list_recent_activity(limit=5)
             if not activities:
-                tk.Label(self.bg_white_right, text="No recent activities.", font=("Segoe UI", 10), bg="white", fg="#6b7280", pady=20).pack()
-            else:
-                for i, r in enumerate(activities):
-                    slip_id, reader_id, b_date, status = r
-                    date_str = b_date.strftime("%Y-%m-%d") if hasattr(b_date, 'strftime') else str(b_date)
-                    icon = "📗" if status == 'RETURNED' else "📚"
-                    
-                    row = tk.Frame(self.bg_white_right, bg="white", pady=15, padx=20)
-                    row.pack(fill=X)
-                    
-                    tk.Label(row, text=icon, font=("Segoe UI", 14), bg="white").pack(side=tk.LEFT, padx=(0, 15))
-                    
-                    info = tk.Frame(row, bg="white")
-                    info.pack(side=tk.LEFT)
-                    tk.Label(info, text=f"Slip #{slip_id} ({status})", font=("Segoe UI", 10, "bold"), bg="white", fg="#111827").pack(anchor="w")
-                    tk.Label(info, text=f"Reader ID: {reader_id} - {date_str}", font=("Segoe UI", 9), bg="white", fg="#6b7280").pack(anchor="w")
-
+                tk.Label(self.bg_white_right, text="No recent activities.", font=("Segoe UI", 10),
+                         bg="white", fg="#6b7280", pady=20).pack()
+            for r in activities:
+                t = r["action_time"]
+                t_str = t.strftime("%d/%m/%Y %H:%M") if hasattr(t, "strftime") else str(t)
+                returned = r["action"] == "RETURNED"
+                row = tk.Frame(self.bg_white_right, bg="white", pady=12, padx=20)
+                row.pack(fill=X)
+                tk.Label(row, text="📗" if returned else "📚", font=("Segoe UI", 14), bg="white").pack(side=tk.LEFT, padx=(0, 15))
+                info = tk.Frame(row, bg="white")
+                info.pack(side=tk.LEFT)
+                verb = "returned" if returned else "borrowed"
+                tk.Label(info, text=f"{r['full_name']} {verb}", font=("Segoe UI", 10, "bold"),
+                         bg="white", fg="#111827").pack(anchor="w")
+                tk.Label(info, text=f"{r['title']} · {t_str}", font=("Segoe UI", 9),
+                         bg="white", fg="#6b7280").pack(anchor="w")
         except Exception as e:
-            print("Lỗi load dữ liệu Dashboard:", e)
+            print("Failed to load dashboard data:", e)

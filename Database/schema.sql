@@ -10,7 +10,33 @@ GO
 USE library_management_system;
 GO
 
--- 1. Bảng Người dùng (Độc giả, Thủ thư, Admin)
+-- 0. Drop existing tables so the script can be re-run (SQL Server 2012+ compatible syntax)
+IF OBJECT_ID(N'dbo.notifications', N'U') IS NOT NULL DROP TABLE dbo.notifications;
+IF OBJECT_ID(N'dbo.fine_payments', N'U') IS NOT NULL DROP TABLE dbo.fine_payments;
+IF OBJECT_ID(N'dbo.fines', N'U') IS NOT NULL DROP TABLE dbo.fines;
+IF OBJECT_ID(N'dbo.reservations', N'U') IS NOT NULL DROP TABLE dbo.reservations;
+IF OBJECT_ID(N'dbo.loan_transactions', N'U') IS NOT NULL DROP TABLE dbo.loan_transactions;
+IF OBJECT_ID(N'dbo.book_copies', N'U') IS NOT NULL DROP TABLE dbo.book_copies;
+IF OBJECT_ID(N'dbo.book_authors', N'U') IS NOT NULL DROP TABLE dbo.book_authors;
+IF OBJECT_ID(N'dbo.book_titles', N'U') IS NOT NULL DROP TABLE dbo.book_titles;
+IF OBJECT_ID(N'dbo.authors', N'U') IS NOT NULL DROP TABLE dbo.authors;
+IF OBJECT_ID(N'dbo.publishers', N'U') IS NOT NULL DROP TABLE dbo.publishers;
+IF OBJECT_ID(N'dbo.categories', N'U') IS NOT NULL DROP TABLE dbo.categories;
+IF OBJECT_ID(N'dbo.system_configs', N'U') IS NOT NULL DROP TABLE dbo.system_configs;
+IF OBJECT_ID(N'dbo.users', N'U') IS NOT NULL DROP TABLE dbo.users;
+-- Tables from the old prototype (no longer used)
+IF OBJECT_ID(N'dbo.BORROW_SLIP_DETAIL', N'U') IS NOT NULL DROP TABLE dbo.BORROW_SLIP_DETAIL;
+IF OBJECT_ID(N'dbo.BORROW_SLIP', N'U') IS NOT NULL DROP TABLE dbo.BORROW_SLIP;
+IF OBJECT_ID(N'dbo.RESERVATION', N'U') IS NOT NULL DROP TABLE dbo.RESERVATION;
+IF OBJECT_ID(N'dbo.FINE', N'U') IS NOT NULL DROP TABLE dbo.FINE;
+IF OBJECT_ID(N'dbo.NOTIFICATION', N'U') IS NOT NULL DROP TABLE dbo.NOTIFICATION;
+IF OBJECT_ID(N'dbo.ACCOUNT', N'U') IS NOT NULL DROP TABLE dbo.ACCOUNT;
+IF OBJECT_ID(N'dbo.BOOK_COPY', N'U') IS NOT NULL DROP TABLE dbo.BOOK_COPY;
+IF OBJECT_ID(N'dbo.BOOK_TITLE', N'U') IS NOT NULL DROP TABLE dbo.BOOK_TITLE;
+IF OBJECT_ID(N'dbo.READER', N'U') IS NOT NULL DROP TABLE dbo.READER;
+GO
+
+-- 1. Users (members, librarians, administrators)
 CREATE TABLE users (
     user_id INT IDENTITY(1,1) PRIMARY KEY,
     card_number VARCHAR(20) UNIQUE NOT NULL,
@@ -28,14 +54,14 @@ CREATE TABLE users (
     created_at DATETIME2 DEFAULT SYSDATETIME()
 );
 
--- 2. Bảng Thể loại sách
+-- 2. Book categories
 CREATE TABLE categories (
     category_id INT IDENTITY(1,1) PRIMARY KEY,
     category_name NVARCHAR(100) UNIQUE NOT NULL,
     description NVARCHAR(MAX)
 );
 
--- 3. Bảng Nhà xuất bản
+-- 3. Publishers
 CREATE TABLE publishers (
     publisher_id INT IDENTITY(1,1) PRIMARY KEY,
     publisher_name NVARCHAR(150) NOT NULL,
@@ -43,14 +69,14 @@ CREATE TABLE publishers (
     contact_email VARCHAR(100)
 );
 
--- 4. Bảng Tác giả
+-- 4. Authors
 CREATE TABLE authors (
     author_id INT IDENTITY(1,1) PRIMARY KEY,
     author_name NVARCHAR(150) NOT NULL,
     biography NVARCHAR(MAX)
 );
 
--- 5. Bảng Đầu sách (Chứa thông tin mô tả sách chung)
+-- 5. Book titles (bibliographic records)
 CREATE TABLE book_titles (
     book_id INT IDENTITY(1,1) PRIMARY KEY,
     isbn VARCHAR(20) UNIQUE NOT NULL,
@@ -63,14 +89,14 @@ CREATE TABLE book_titles (
     is_deleted BIT NOT NULL DEFAULT 0
 );
 
--- 6. Bảng Trung gian Đầu sách & Tác giả (N-N)
+-- 6. Title <-> author link table (N-N)
 CREATE TABLE book_authors (
     book_id INT NOT NULL REFERENCES book_titles(book_id) ON DELETE CASCADE,
     author_id INT NOT NULL REFERENCES authors(author_id) ON DELETE CASCADE,
     PRIMARY KEY (book_id, author_id)
 );
 
--- 7. Bảng Bản sao vật lý (Mỗi cuốn sách thực tế trên kệ)
+-- 7. Physical copies (each barcode-tagged item on the shelf)
 CREATE TABLE book_copies (
     copy_id INT IDENTITY(1,1) PRIMARY KEY,
     book_id INT NOT NULL REFERENCES book_titles(book_id) ON DELETE CASCADE,
@@ -82,7 +108,7 @@ CREATE TABLE book_copies (
         CONSTRAINT chk_copy_status CHECK (status IN ('AVAILABLE', 'BORROWED', 'RESERVED', 'DAMAGED', 'LOST'))
 );
 
--- 8. Bảng Phiếu mượn/trả
+-- 8. Loan transactions (one row per borrowed copy)
 CREATE TABLE loan_transactions (
     loan_id INT IDENTITY(1,1) PRIMARY KEY,
     copy_id INT NOT NULL REFERENCES book_copies(copy_id) ON DELETE NO ACTION,
@@ -97,7 +123,7 @@ CREATE TABLE loan_transactions (
     status VARCHAR(20) NOT NULL DEFAULT 'BORROWED' CONSTRAINT chk_loan_status CHECK (status IN ('BORROWED', 'RETURNED', 'OVERDUE'))
 );
 
--- 9. Bảng Hàng đợi đặt trước (FIFO)
+-- 9. Reservation queue (FIFO)
 CREATE TABLE reservations (
     reservation_id INT IDENTITY(1,1) PRIMARY KEY,
     book_id INT NOT NULL REFERENCES book_titles(book_id) ON DELETE CASCADE,
@@ -109,7 +135,7 @@ CREATE TABLE reservations (
         CONSTRAINT chk_res_status CHECK (status IN ('WAITING', 'READY_FOR_PICKUP', 'FULFILLED', 'CANCELLED', 'EXPIRED'))
 );
 
--- 10. Bảng Tiền phạt
+-- 10. Fines
 CREATE TABLE fines (
     fine_id INT IDENTITY(1,1) PRIMARY KEY,
     loan_id INT NOT NULL REFERENCES loan_transactions(loan_id) ON DELETE CASCADE,
@@ -121,7 +147,7 @@ CREATE TABLE fines (
     created_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
 );
 
--- 11. Bảng Thanh toán biên lai
+-- 11. Fine payments / receipts
 CREATE TABLE fine_payments (
     payment_id INT IDENTITY(1,1) PRIMARY KEY,
     fine_id INT NOT NULL REFERENCES fines(fine_id) ON DELETE NO ACTION,
@@ -132,7 +158,7 @@ CREATE TABLE fine_payments (
     payment_date DATETIME2 NOT NULL DEFAULT SYSDATETIME()
 );
 
--- 12. Bảng Thông báo (Email/Push notification)
+-- 12. Notifications (in-app inbox + e-mail outbox)
 CREATE TABLE notifications (
     notification_id INT IDENTITY(1,1) PRIMARY KEY,
     user_id INT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
@@ -140,10 +166,11 @@ CREATE TABLE notifications (
     title NVARCHAR(255) NOT NULL,
     message NVARCHAR(MAX) NOT NULL,
     is_read BIT NOT NULL DEFAULT 0,
+    email_sent BIT NOT NULL DEFAULT 0,   -- outbox flag: 1 once the e-mail has been delivered
     sent_at DATETIME2 NOT NULL DEFAULT SYSDATETIME()
 );
 
--- 13. Bảng Cấu hình tham số hệ thống
+-- 13. System configuration (business thresholds)
 CREATE TABLE system_configs (
     config_key VARCHAR(50) PRIMARY KEY,
     config_value NVARCHAR(100) NOT NULL,
@@ -153,19 +180,21 @@ CREATE TABLE system_configs (
 );
 GO
 
--- 14. CHỈ MỤC (INDEXES) Tối ưu hóa tốc độ truy vấn
+-- 14. Indexes for search and circulation performance
 CREATE INDEX idx_book_title ON book_titles(title);
 CREATE INDEX idx_author_name ON authors(author_name);
 CREATE INDEX idx_copy_status ON book_copies(book_id, status);
 CREATE INDEX idx_loan_member_status ON loan_transactions(member_id, status);
 CREATE INDEX idx_reservation_fifo ON reservations(book_id, status, reservation_date);
+CREATE INDEX idx_notification_outbox ON notifications(email_sent, sent_at);
 GO
 
--- 15. Khởi tạo dữ liệu cấu hình nghiệp vụ mặc định
+-- 15. Default business rule values
 INSERT INTO system_configs (config_key, config_value, description) VALUES
-('MAX_BORROW_BOOKS', N'5', N'Số cuốn sách tối đa độc giả được mượn cùng lúc'),
-('MAX_BORROW_DAYS', N'14', N'Số ngày mượn sách tối đa cho mỗi lượt'),
-('MAX_RENEWAL_TIMES', N'2', N'Số lần gia hạn sách tối đa'),
-('RESERVATION_HOLD_HOURS', N'48', N'Thời gian tối đa giữ sách đặt trước tại quầy (giờ)'),
-('FINE_PER_DAY_VND', N'5000', N'Đơn giá phạt quá hạn mỗi ngày tính bằng VNĐ');
+('MAX_BORROW_BOOKS', N'5', N'Maximum number of books a member can borrow at the same time'),
+('MAX_BORROW_DAYS', N'14', N'Loan period in days'),
+('MAX_RENEWAL_TIMES', N'2', N'Maximum number of renewals per loan'),
+('RESERVATION_HOLD_HOURS', N'48', N'Hours a reserved copy is held at the desk'),
+('FINE_PER_DAY_VND', N'5000', N'Overdue fine per day (VND)'),
+('DAMAGE_FINE_PERCENT', N'50', N'Damaged book compensation (% of cover price). Lost books cost 100% of cover price');
 GO
